@@ -534,6 +534,9 @@ fn compare_predicates(
         if is_redundant_derived_object_field_predicate(d_idx, d_atom, &derived_canonical) {
             continue;
         }
+        if is_redundant_contains_with_regex(d_idx, d_atom, &derived_canonical) {
+            continue;
+        }
         diagnostics.push(Diagnostic {
             severity: derived_extra_severity(policy),
             code: "TI1002".to_string(),
@@ -636,6 +639,19 @@ fn rhs_looks_like_object_literal(rhs: &str) -> bool {
     }
     let re_named = Regex::new(r"^[a-z0-9_]+\{.*\}$").expect("regex");
     re_named.is_match(trimmed)
+}
+
+fn is_redundant_contains_with_regex(
+    idx: usize,
+    atom: &PredicateAtom,
+    derived: &[(PredicateAtom, &crate::ir::Predicate)],
+) -> bool {
+    if atom.kind != "contains" {
+        return false;
+    }
+    derived.iter().enumerate().any(|(other_idx, (other, _))| {
+        other_idx != idx && other.lhs == atom.lhs && other.kind == "matches_regex"
+    })
 }
 
 fn is_stricter_predicate(ground: &PredicateAtom, derived: &PredicateAtom) -> bool {
@@ -2625,6 +2641,7 @@ mod tests {
         expand_object_literal_eq_predicate,
         is_ignorable_counter_setup,
         is_ignorable_presence_scaffold,
+        is_redundant_contains_with_regex,
         is_redundant_derived_object_field_predicate,
         is_redundant_derived_presence_predicate, is_redundant_ground_presence_predicate,
         is_stricter_predicate, normalize_predicate_expr,
@@ -2987,6 +3004,38 @@ mod tests {
             &atoms[0].0,
             &atoms
         ));
+    }
+
+    #[test]
+    fn redundant_contains_with_regex_is_detected() {
+        let derived_predicates = [
+            pred(PredicateAtom {
+                kind: "matches_regex".to_string(),
+                lhs: "firstsourcetext".to_string(),
+                rhs: "/^\\[/".to_string(),
+            }),
+            pred(PredicateAtom {
+                kind: "contains".to_string(),
+                lhs: "firstsourcetext".to_string(),
+                rhs: "\"utc-\"".to_string(),
+            }),
+        ];
+        let atoms = vec![
+            (derived_predicates[0].atom.clone(), &derived_predicates[0]),
+            (derived_predicates[1].atom.clone(), &derived_predicates[1]),
+        ];
+        assert!(is_redundant_contains_with_regex(1, &atoms[1].0, &atoms));
+    }
+
+    #[test]
+    fn contains_without_regex_is_not_redundant() {
+        let derived_predicates = [pred(PredicateAtom {
+            kind: "contains".to_string(),
+            lhs: "firstsourcetext".to_string(),
+            rhs: "\"utc-\"".to_string(),
+        })];
+        let atoms = vec![(derived_predicates[0].atom.clone(), &derived_predicates[0])];
+        assert!(!is_redundant_contains_with_regex(0, &atoms[0].0, &atoms));
     }
 
     #[test]
