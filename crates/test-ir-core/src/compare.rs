@@ -357,7 +357,9 @@ fn compare_predicates(
         if let Some((d_idx, _)) = derived_canonical
             .iter()
             .enumerate()
-            .find(|(idx, (d_atom, _))| !derived_used[*idx] && d_atom == g_atom)
+            .find(|(idx, (d_atom, _))| {
+                !derived_used[*idx] && predicate_atoms_equivalent_with_call_arg_flex(g_atom, d_atom)
+            })
         {
             ground_used[g_idx] = true;
             derived_used[d_idx] = true;
@@ -800,6 +802,15 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
         }
     }
 
+    if (atom.kind == "lt" || atom.kind == "lte")
+        && is_small_float_threshold(&atom.rhs)
+        && let Some((lhs, rhs)) = parse_abs_diff_expr(&atom.lhs)
+    {
+        atom.kind = "eq".to_string();
+        atom.lhs = lhs;
+        atom.rhs = rhs;
+    }
+
     if atom.lhs == "delegatedsessionkey.len()" {
         if (atom.kind == "neq" && atom.rhs == "0")
             || (atom.kind == "gt" && atom.rhs == "0")
@@ -958,7 +969,9 @@ fn split_top_level_colon_once(input: &str) -> Option<(&str, &str)> {
 
 fn predicate_atoms_equivalent_with_call_arg_flex(a: &PredicateAtom, b: &PredicateAtom) -> bool {
     if a.kind != b.kind || a.rhs != b.rhs {
-        return false;
+        if !predicate_atoms_equivalent_nonzero_count_presence(a, b) {
+            return false;
+        }
     }
     if a.lhs == b.lhs {
         return true;
@@ -979,6 +992,33 @@ fn predicate_atoms_equivalent_with_call_arg_flex(a: &PredicateAtom, b: &Predicat
 
 fn strip_call_arg_segment(lhs: &str) -> String {
     lhs.replace(".args[0].", ".")
+}
+
+fn predicate_atoms_equivalent_nonzero_count_presence(a: &PredicateAtom, b: &PredicateAtom) -> bool {
+    let Some(a_lhs) = nonzero_count_presence_lhs(a) else {
+        return false;
+    };
+    let Some(b_lhs) = nonzero_count_presence_lhs(b) else {
+        return false;
+    };
+    a_lhs == b_lhs
+        || lhs_equivalent_with_result_prefix(a_lhs, b_lhs)
+        || lhs_equivalent_count_alias(a_lhs, b_lhs)
+}
+
+fn nonzero_count_presence_lhs(atom: &PredicateAtom) -> Option<&str> {
+    let is_count_expr = atom.lhs.ends_with(".len()") || atom.lhs.ends_with("count");
+    if !is_count_expr {
+        return None;
+    }
+    let present = (atom.kind == "neq" && atom.rhs == "0")
+        || (atom.kind == "gt" && atom.rhs == "0")
+        || (atom.kind == "gte" && atom.rhs == "1");
+    if present {
+        Some(&atom.lhs)
+    } else {
+        None
+    }
 }
 
 fn lhs_equivalent_with_result_prefix(a: &str, b: &str) -> bool {
@@ -1021,6 +1061,7 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("durationmilliseconds", "");
     s = s.replace("newdate(", "parsedatetime(");
     s = s.replace(").gettime()", ")");
+    s = s.replace("torfc3339(", "toiso()");
     s = s.replace("mockexpandcalls", "expandcalls");
     s = s.replace("completecalls", "expandcalls");
     s = s.replace("completemockcalls", "expandcalls");
@@ -1105,8 +1146,15 @@ fn normalize_predicate_expr(input: &str) -> String {
     let re_calls_fn_len = Regex::new(r"([a-z0-9]+calls)\(\)\.len\(\)").expect("regex");
     s = re_calls_fn_len.replace_all(&s, "$1.len()").to_string();
     let re_calls_atomic_load =
-        Regex::new(r"([a-z0-9]+calls)\.load\(orderingseqcst\)").expect("regex");
+        Regex::new(r"([a-z0-9]+calls)\.load\(\s*orderingseqcst\s*\)").expect("regex");
     s = re_calls_atomic_load.replace_all(&s, "$1.len()").to_string();
+    s = s.replace("expandcalls.load(orderingseqcst)", "expandcalls.len()");
+    if s.ends_with(".load(orderingseqcst)") {
+        s = format!(
+            "{}.len()",
+            s.trim_end_matches(".load(orderingseqcst)")
+        );
+    }
     let re_call_double_index = Regex::new(r"([a-z0-9]+calls\[[0-9]+\])\[[0-9]+\]").expect("regex");
     s = re_call_double_index.replace_all(&s, "$1").to_string();
     let re_call_double_index_dot =
@@ -1152,6 +1200,48 @@ fn normalize_predicate_expr(input: &str) -> String {
     if re_result_re_alias.is_match(&s) {
         s = "result.re".to_string();
     }
+    let re_messages_first_created_at = Regex::new(
+        r"^result\.messages\.first\(\)\.map\(\|[a-z0-9_]+\|[a-z0-9_]+\.createdat\.toiso\(\)\)+$",
+    )
+    .expect("regex");
+    if re_messages_first_created_at.is_match(&s) {
+        s = "messages[0].createdat.toiso()".to_string();
+    }
+    let re_messages_last_created_at = Regex::new(
+        r"^result\.messages\.last\(\)\.map\(\|[a-z0-9_]+\|[a-z0-9_]+\.createdat\.toiso\(\)\)+$",
+    )
+    .expect("regex");
+    if re_messages_last_created_at.is_match(&s) {
+        s = "messages[messages.len()-1].createdat.toiso()".to_string();
+    }
+    let re_summaries_first_created_at = Regex::new(
+        r"^result\.summaries\.first\(\)\.map\(\|[a-z0-9_]+\|[a-z0-9_]+\.createdat\.toiso\(\)\)+$",
+    )
+    .expect("regex");
+    if re_summaries_first_created_at.is_match(&s) {
+        s = "result.summaries[0].createdat.toiso()".to_string();
+    }
+    let re_summaries_last_created_at = Regex::new(
+        r"^result\.summaries\.last\(\)\.map\(\|[a-z0-9_]+\|[a-z0-9_]+\.createdat\.toiso\(\)\)+$",
+    )
+    .expect("regex");
+    if re_summaries_last_created_at.is_match(&s) {
+        s = "result.summaries[result.summaries.len()-1].createdat.toiso()".to_string();
+    }
+    let re_context_items_all_message = Regex::new(
+        r"^([a-z0-9\.\[\]]+)\.iter\(\)\.all\(\|[a-z0-9_]+\|matches!\([a-z0-9_]+\.itemtype,sievelcmstoresummarystorecontextitemtypemessage\)\)$",
+    )
+    .expect("regex");
+    s = re_context_items_all_message
+        .replace_all(&s, "$1.every((item)=>item.itemtype===\"message\")")
+        .to_string();
+    let re_context_items_any_summary = Regex::new(
+        r"^([a-z0-9\.\[\]]+)\.iter\(\)\.any\(\|[a-z0-9_]+\|matches!\([a-z0-9_]+\.itemtype,sievelcmstoresummarystorecontextitemtypesummary\)\)$",
+    )
+    .expect("regex");
+    s = re_context_items_any_summary
+        .replace_all(&s, "$1.some((item)=>item.itemtype===\"summary\")")
+        .to_string();
 
     s = s.replace(".tolowerc()", ".tolowercase()");
     s = s.replace(".tolowercase()", ".tolowercase()");
@@ -1250,6 +1340,10 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("result.children.mapfield(summaryid)", "ids");
     s = s.replace("childids", "ids");
     s = s.replace("lastcontent", "lastagentmessage");
+    s = s.replace("moderatelevel", "moderate.level");
+    s = s.replace("highlevel", "high.level");
+    s = s.replace("moderateratio", "moderate.ratio");
+    s = s.replace("highratio", "high.ratio");
     let re_msg_dot = Regex::new(r"\bmsg\.").expect("regex");
     s = re_msg_dot.replace_all(&s, "message.").to_string();
     let re_result_alias = Regex::new(r"^r[0-9]+\.(.+)$").expect("regex");
@@ -1300,9 +1394,20 @@ fn normalize_predicate_expr(input: &str) -> String {
     {
         s = format!("\"{}\"", suffix.as_str());
     }
+    let re_token_risk_level = Regex::new(r"^lcmexpansiontokenrisklevel([a-z0-9]+)$").expect("regex");
+    if let Some(caps) = re_token_risk_level.captures(&s)
+        && let Some(suffix) = caps.get(1)
+    {
+        s = format!("\"{}\"", suffix.as_str());
+    }
 
     while s.starts_with('.') {
         s.remove(0);
+    }
+    while s.ends_with(')')
+        && s.chars().filter(|c| *c == ')').count() > s.chars().filter(|c| *c == '(').count()
+    {
+        s.pop();
     }
 
     s
@@ -1582,6 +1687,22 @@ fn parse_binary_comparison(input: &str) -> Option<(String, &'static str, String)
         }
     }
     None
+}
+
+fn parse_abs_diff_expr(input: &str) -> Option<(String, String)> {
+    let re = Regex::new(r"^([a-z0-9\.\[\]]+)-([a-z0-9\.\[\]]+)\.abs\(\)$").expect("regex");
+    let caps = re.captures(input)?;
+    Some((
+        caps.get(1)?.as_str().to_string(),
+        caps.get(2)?.as_str().to_string(),
+    ))
+}
+
+fn is_small_float_threshold(input: &str) -> bool {
+    if let Ok(v) = input.parse::<f64>() {
+        return v > 0.0 && v <= 1e-6;
+    }
+    false
 }
 
 fn unwrap_some_arg_for_call(input: &str, fn_name: &str) -> String {
@@ -1894,6 +2015,10 @@ mod tests {
             normalize_predicate_expr("LcmExpansionRoutingActionExpandShallow"),
             "\"expandshallow\""
         );
+        assert_eq!(
+            normalize_predicate_expr("LcmExpansionTokenRiskLevelModerate"),
+            "\"moderate\""
+        );
     }
 
     #[test]
@@ -2001,6 +2126,32 @@ mod tests {
         assert_eq!(
             normalize_predicate_expr("file.storageUri"),
             "result.file.storageuri"
+        );
+        assert_eq!(
+            normalize_predicate_expr("newTime.to_rfc3339("),
+            "newtime.toiso()"
+        );
+        assert_eq!(
+            normalize_predicate_expr(
+                "result.messages.first().map(|row|row.created_at.to_iso())"
+            ),
+            "messages[0].createdat.toiso()"
+        );
+        assert_eq!(
+            normalize_predicate_expr(
+                "result.summaries.last().map(|row|row.created_at.to_iso())"
+            ),
+            "result.summaries[result.summaries.len()-1].createdat.toiso()"
+        );
+        assert_eq!(
+            normalize_predicate_expr(
+                "contextItems.iter().all(|item|matches!(item.itemType,SieveLcmStore::SummaryStore::ContextItemType::Message))"
+            ),
+            "contextitems.every((item)=>item.itemtype===\"message\")"
+        );
+        assert_eq!(
+            normalize_predicate_expr("messages[0].createdAt.toIso()))"),
+            "messages[0].createdat.toiso()"
         );
     }
 
@@ -2328,6 +2479,19 @@ mod tests {
     }
 
     #[test]
+    fn canonicalize_small_abs_diff_to_equality() {
+        let atom = PredicateAtom {
+            kind: "lt".to_string(),
+            lhs: "moderateRatio-expansionRoutingThresholds.moderateTokenRiskRatio.abs()".to_string(),
+            rhs: "1e-8".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "eq");
+        assert_eq!(canonical.lhs, "moderate.ratio");
+        assert_eq!(canonical.rhs, "expansionroutingthresholds.moderatetokenriskratio");
+    }
+
+    #[test]
     fn expand_object_containing_predicate_to_field_atoms() {
         let atom = PredicateAtom {
             kind: "eq".to_string(),
@@ -2384,6 +2548,21 @@ mod tests {
             rhs: "2".to_string(),
         };
         assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground2, &derived2));
+    }
+
+    #[test]
+    fn predicate_atom_equivalence_allows_nonzero_count_form_variants() {
+        let ground = PredicateAtom {
+            kind: "gte".to_string(),
+            lhs: "expandcalls.len()".to_string(),
+            rhs: "1".to_string(),
+        };
+        let derived = PredicateAtom {
+            kind: "neq".to_string(),
+            lhs: "expandcalls.len()".to_string(),
+            rhs: "0".to_string(),
+        };
+        assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground, &derived));
     }
 
     #[test]
