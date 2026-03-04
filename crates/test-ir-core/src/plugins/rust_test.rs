@@ -175,6 +175,7 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
 fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> Vec<Predicate> {
     let mut out = Vec::new();
     out.extend(parse_let_presence_predicates(file, src, body, body_offset));
+    out.extend(parse_match_variant_predicates(file, src, body, body_offset));
     out.extend(parse_assert_eq_predicates(file, src, body, body_offset));
     out.extend(parse_assert_ne_predicates(file, src, body, body_offset));
     out.extend(parse_assert_predicates(file, src, body, body_offset));
@@ -497,6 +498,282 @@ fn parse_assert_predicates(
         cursor = close + 1;
     }
     out
+}
+
+fn parse_match_variant_predicates(
+    file: &Path,
+    src: &str,
+    body: &str,
+    body_offset: usize,
+) -> Vec<Predicate> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(found) = body[cursor..].find("match") {
+        let start = cursor + found;
+        if !is_match_keyword_boundary(body, start, start + "match".len()) {
+            cursor = start + "match".len();
+            continue;
+        }
+        let mut expr_start = start + "match".len();
+        while expr_start < body.len() && body.as_bytes()[expr_start].is_ascii_whitespace() {
+            expr_start += 1;
+        }
+        let Some(open_brace) = find_top_level_char(body, expr_start, '{') else {
+            cursor = start + "match".len();
+            continue;
+        };
+        let expr = body[expr_start..open_brace].trim();
+        if expr.is_empty() {
+            cursor = open_brace + 1;
+            continue;
+        }
+        let Some(close_brace) = find_matching_brace(body, open_brace) else {
+            cursor = open_brace + 1;
+            continue;
+        };
+        let arms = body[open_brace + 1..close_brace].trim();
+        if let Some(literal) = infer_nonpanic_match_variant_literal(arms) {
+            let lhs = normalize_match_target_expr(expr, literal);
+            out.push(Predicate {
+                atom: PredicateAtom {
+                    kind: "eq".to_string(),
+                    lhs,
+                    rhs: format!("\"{literal}\""),
+                },
+                span: span_from_offset(file, src, body_offset + start),
+            });
+        }
+        cursor = close_brace + 1;
+    }
+    out
+}
+
+fn is_match_keyword_boundary(src: &str, start: usize, end: usize) -> bool {
+    let prev_ok = start == 0
+        || !src
+            .as_bytes()
+            .get(start - 1)
+            .copied()
+            .map(is_ident_byte)
+            .unwrap_or(false);
+    let next_ok = end >= src.len()
+        || !src
+            .as_bytes()
+            .get(end)
+            .copied()
+            .map(is_ident_byte)
+            .unwrap_or(false);
+    prev_ok && next_ok
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn infer_nonpanic_match_variant_literal(arms_src: &str) -> Option<&'static str> {
+    let mut nonpanic_literal: Option<&'static str> = None;
+    let mut has_panic_variant = false;
+
+    for (pattern, body) in parse_match_arms(arms_src) {
+        let Some(literal) = map_match_variant_pattern_to_literal(pattern.trim()) else {
+            continue;
+        };
+        if is_panic_arm(&body) {
+            has_panic_variant = true;
+            continue;
+        }
+        if nonpanic_literal.is_some() {
+            return None;
+        }
+        nonpanic_literal = Some(literal);
+    }
+
+    if has_panic_variant {
+        return nonpanic_literal;
+    }
+    None
+}
+
+fn map_match_variant_pattern_to_literal(pattern: &str) -> Option<&'static str> {
+    let normalized = normalize_expr(pattern);
+    let compact = normalized.replace("::", "");
+    if compact.starts_with("describeresulttypesummary(") || compact == "describeresulttypesummary" {
+        return Some("summary");
+    }
+    if compact.starts_with("describeresulttypefile(") || compact == "describeresulttypefile" {
+        return Some("file");
+    }
+    None
+}
+
+fn is_panic_arm(arm_body: &str) -> bool {
+    let normalized = normalize_expr(arm_body);
+    normalized.contains("panic!(") || normalized.contains("unreachable!(") || normalized.contains("todo!(")
+}
+
+fn normalize_match_target_expr(expr: &str, literal: &str) -> String {
+    let lhs = normalize_expr(expr);
+    if (literal == "summary" || literal == "file") && lhs.ends_with(".result") {
+        let base = lhs.trim_end_matches(".result");
+        return format!("{base}.type");
+    }
+    lhs
+}
+
+fn find_top_level_char(input: &str, start: usize, target: char) -> Option<usize> {
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices().skip_while(|(i, _)| *i < start) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+        if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 && ch == target {
+            return Some(idx);
+        }
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_match_arms(input: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < input.len() {
+        while cursor < input.len() {
+            let b = input.as_bytes()[cursor];
+            if b.is_ascii_whitespace() || b == b',' {
+                cursor += 1;
+            } else {
+                break;
+            }
+        }
+        if cursor >= input.len() {
+            break;
+        }
+
+        let Some(op_idx) = find_top_level_operator_pos(input, cursor, "=>") else {
+            break;
+        };
+        let pattern = input[cursor..op_idx].trim().to_string();
+        if pattern.is_empty() {
+            break;
+        }
+
+        let mut body_start = op_idx + "=>".len();
+        while body_start < input.len() && input.as_bytes()[body_start].is_ascii_whitespace() {
+            body_start += 1;
+        }
+        if body_start >= input.len() {
+            break;
+        }
+
+        let body_end = if input.as_bytes().get(body_start).copied() == Some(b'{') {
+            find_matching_brace(input, body_start)
+                .map(|idx| idx + 1)
+                .unwrap_or(input.len())
+        } else {
+            find_top_level_char(input, body_start, ',').unwrap_or(input.len())
+        };
+        let body = input[body_start..body_end].trim().to_string();
+        if !body.is_empty() {
+            out.push((pattern, body));
+        }
+
+        cursor = body_end;
+    }
+
+    out
+}
+
+fn find_top_level_operator_pos(input: &str, start: usize, op: &str) -> Option<usize> {
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = input.as_bytes();
+    let op_bytes = op.as_bytes();
+
+    let mut i = start;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if in_single || in_double {
+            i += 1;
+            continue;
+        }
+
+        if depth_paren == 0
+            && depth_brace == 0
+            && depth_bracket == 0
+            && i + op_bytes.len() <= bytes.len()
+            && &bytes[i..i + op_bytes.len()] == op_bytes
+        {
+            return Some(i);
+        }
+
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_assert_condition(

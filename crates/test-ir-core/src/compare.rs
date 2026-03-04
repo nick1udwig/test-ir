@@ -519,6 +519,9 @@ fn compare_predicates(
         if is_redundant_presence_predicate(d_atom, &ground_canonical) {
             continue;
         }
+        if is_redundant_derived_presence_predicate(d_idx, d_atom, &derived_canonical) {
+            continue;
+        }
         diagnostics.push(Diagnostic {
             severity: derived_extra_severity(policy),
             code: "TI1002".to_string(),
@@ -565,6 +568,24 @@ fn is_redundant_ground_presence_predicate(
         other.lhs == ground_atom.lhs
             || other.lhs.starts_with(&format!("{}.", ground_atom.lhs))
             || other.lhs.starts_with(&format!("{}[", ground_atom.lhs))
+    })
+}
+
+fn is_redundant_derived_presence_predicate(
+    idx: usize,
+    derived_atom: &PredicateAtom,
+    derived: &[(PredicateAtom, &crate::ir::Predicate)],
+) -> bool {
+    if derived_atom.kind != "is_present" {
+        return false;
+    }
+    derived.iter().enumerate().any(|(other_idx, (other, _))| {
+        if other_idx == idx || other.kind == "is_present" || other.kind == "is_absent" {
+            return false;
+        }
+        other.lhs == derived_atom.lhs
+            || other.lhs.starts_with(&format!("{}.", derived_atom.lhs))
+            || other.lhs.starts_with(&format!("{}[", derived_atom.lhs))
     })
 }
 
@@ -2553,7 +2574,8 @@ mod tests {
         expand_array_eq_predicate, expand_object_containing_predicate,
         expand_object_literal_eq_predicate,
         is_ignorable_counter_setup,
-        is_redundant_ground_presence_predicate, is_stricter_predicate, normalize_predicate_expr,
+        is_redundant_derived_presence_predicate, is_redundant_ground_presence_predicate,
+        is_stricter_predicate, normalize_predicate_expr,
         is_tautological_predicate,
         predicate_atoms_equivalent_with_call_arg_flex,
     };
@@ -2809,6 +2831,42 @@ mod tests {
         })];
         let atoms = vec![(ground_predicates[0].atom.clone(), &ground_predicates[0])];
         assert!(!is_redundant_ground_presence_predicate(
+            0,
+            &atoms[0].0,
+            &atoms
+        ));
+    }
+
+    #[test]
+    fn redundant_derived_presence_is_detected_for_same_lhs() {
+        let derived_predicates = [
+            pred(PredicateAtom {
+                kind: "is_present".to_string(),
+                lhs: "conversation".to_string(),
+                rhs: String::new(),
+            }),
+            pred(PredicateAtom {
+                kind: "eq".to_string(),
+                lhs: "conversation.id".to_string(),
+                rhs: "42".to_string(),
+            }),
+        ];
+        let atoms = vec![
+            (derived_predicates[0].atom.clone(), &derived_predicates[0]),
+            (derived_predicates[1].atom.clone(), &derived_predicates[1]),
+        ];
+        assert!(is_redundant_derived_presence_predicate(0, &atoms[0].0, &atoms));
+    }
+
+    #[test]
+    fn derived_presence_is_not_redundant_without_refinement() {
+        let derived_predicates = [pred(PredicateAtom {
+            kind: "is_present".to_string(),
+            lhs: "conversation".to_string(),
+            rhs: String::new(),
+        })];
+        let atoms = vec![(derived_predicates[0].atom.clone(), &derived_predicates[0])];
+        assert!(!is_redundant_derived_presence_predicate(
             0,
             &atoms[0].0,
             &atoms

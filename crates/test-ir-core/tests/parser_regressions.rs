@@ -391,3 +391,47 @@ fn struct_eq_fields() {
         a.kind == "eq" && a.lhs == "call.includemessages" && a.rhs == "true"
     }));
 }
+
+#[test]
+fn rust_match_describe_summary_arm_emits_result_type_predicate() {
+    let suite = compile_rust(
+        r#"#[test]
+fn describe_summary_match() {
+    match result.result {
+        DescribeResultType::Summary(summary) => {
+            assert_eq!(summary.id, "sum_1");
+        }
+        DescribeResultType::File(_) => panic!("expected summary"),
+    }
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms
+        .iter()
+        .any(|a| a.kind == "eq" && a.lhs == "result.type" && a.rhs == "\"summary\""));
+}
+
+#[test]
+fn rust_match_describe_file_arm_emits_result_type_predicate() {
+    let suite = compile_rust(
+        r#"#[test]
+fn describe_file_match() {
+    match result.result {
+        DescribeResultType::Summary(_) => panic!("expected file"),
+        DescribeResultType::File(file) => {
+            assert_eq!(file.storage_uri, "s3://bucket/data.csv");
+        }
+    }
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms
+        .iter()
+        .any(|a| a.kind == "eq" && a.lhs == "result.type" && a.rhs == "\"file\""));
+}
