@@ -192,11 +192,22 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
 
         let mut chain = skip_ws(body, expect_close + 1);
         let mut is_not = false;
-        if body.get(chain..).unwrap_or_default().starts_with(".not") {
-            is_not = true;
-            chain += 4;
+        let mut is_rejects = false;
+        loop {
+            if body.get(chain..).unwrap_or_default().starts_with(".not") {
+                is_not = !is_not;
+                chain += 4;
+                chain = skip_ws(body, chain);
+                continue;
+            }
+            if body.get(chain..).unwrap_or_default().starts_with(".rejects") {
+                is_rejects = true;
+                chain += 8;
+                chain = skip_ws(body, chain);
+                continue;
+            }
+            break;
         }
-        chain = skip_ws(body, chain);
         if body.as_bytes().get(chain).copied() != Some(b'.') {
             cursor = expect_close + 1;
             continue;
@@ -217,8 +228,10 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
         let matcher = &body[matcher_start..chain];
         chain = skip_ws(body, chain);
 
-        let mut lhs_final = lhs.clone();
-        let (kind, rhs, end_cursor) = match matcher {
+        let mut emitted: Vec<PredicateAtom> = Vec::new();
+        let mut end_cursor = expect_close + 1;
+
+        match matcher {
             "toBe"
             | "toEqual"
             | "toContain"
@@ -227,7 +240,8 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
             | "toBeLessThan"
             | "toBeLessThanOrEqual"
             | "toBeGreaterThan"
-            | "toBeGreaterThanOrEqual" => {
+            | "toBeGreaterThanOrEqual"
+            | "toBeCloseTo" => {
                 if body.as_bytes().get(chain).copied() != Some(b'(') {
                     cursor = expect_close + 1;
                     continue;
@@ -238,6 +252,7 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 };
                 let args = &body[chain + 1..arg_close];
                 let arg = first_argument(args);
+                let mut lhs_final = lhs.clone();
                 let kind = match (matcher, is_not) {
                     ("toContain", true) => "not_contains",
                     ("toContain", false) => "contains",
@@ -253,13 +268,20 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                     ("toBeLessThanOrEqual", true) => "gt",
                     ("toBeGreaterThan", true) => "lte",
                     ("toBeGreaterThanOrEqual", true) => "lt",
+                    ("toBeCloseTo", true) => "neq",
+                    ("toBeCloseTo", false) => "eq",
                     (_, true) => "neq",
                     (_, false) => "eq",
                 };
                 if matcher == "toHaveLength" {
                     lhs_final = format!("{}.len()", lhs);
                 }
-                (kind.to_string(), normalize_expr(arg), arg_close + 1)
+                emitted.push(PredicateAtom {
+                    kind: kind.to_string(),
+                    lhs: lhs_final,
+                    rhs: normalize_expr(arg),
+                });
+                end_cursor = arg_close + 1;
             }
             "toBeDefined" | "toBeUndefined" | "toBeNull" => {
                 let kind = match (matcher, is_not) {
@@ -271,22 +293,188 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                     ("toBeNull", true) => "is_present",
                     _ => "unknown",
                 };
-                (kind.to_string(), String::new(), chain)
+                emitted.push(PredicateAtom {
+                    kind: kind.to_string(),
+                    lhs: lhs.clone(),
+                    rhs: String::new(),
+                });
+            }
+            "toBeTypeOf" => {
+                if body.as_bytes().get(chain).copied() != Some(b'(') {
+                    cursor = expect_close + 1;
+                    continue;
+                }
+                let Some(arg_close) = find_matching_paren(body, chain) else {
+                    cursor = expect_close + 1;
+                    continue;
+                };
+                let arg = normalize_expr(first_argument(&body[chain + 1..arg_close]));
+                emitted.push(PredicateAtom {
+                    kind: if is_not {
+                        "neq".to_string()
+                    } else {
+                        "eq".to_string()
+                    },
+                    lhs: format!("typeof{}", lhs),
+                    rhs: arg,
+                });
+                end_cursor = arg_close + 1;
+            }
+            "toHaveBeenCalledTimes" | "toHaveBeenCalledOnce" | "toHaveBeenCalled" => {
+                let call_len_lhs = format!("{}.calls.len()", lhs);
+                match matcher {
+                    "toHaveBeenCalledTimes" => {
+                        if body.as_bytes().get(chain).copied() != Some(b'(') {
+                            cursor = expect_close + 1;
+                            continue;
+                        }
+                        let Some(arg_close) = find_matching_paren(body, chain) else {
+                            cursor = expect_close + 1;
+                            continue;
+                        };
+                        let arg = normalize_expr(first_argument(&body[chain + 1..arg_close]));
+                        emitted.push(PredicateAtom {
+                            kind: if is_not { "neq" } else { "eq" }.to_string(),
+                            lhs: call_len_lhs,
+                            rhs: arg,
+                        });
+                        end_cursor = arg_close + 1;
+                    }
+                    "toHaveBeenCalledOnce" => {
+                        emitted.push(PredicateAtom {
+                            kind: if is_not { "neq" } else { "eq" }.to_string(),
+                            lhs: call_len_lhs,
+                            rhs: "1".to_string(),
+                        });
+                    }
+                    "toHaveBeenCalled" => {
+                        if is_not {
+                            emitted.push(PredicateAtom {
+                                kind: "eq".to_string(),
+                                lhs: call_len_lhs,
+                                rhs: "0".to_string(),
+                            });
+                        } else {
+                            emitted.push(PredicateAtom {
+                                kind: "gte".to_string(),
+                                lhs: call_len_lhs,
+                                rhs: "1".to_string(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "toHaveBeenCalledWith" => {
+                if body.as_bytes().get(chain).copied() != Some(b'(') {
+                    cursor = expect_close + 1;
+                    continue;
+                }
+                let Some(arg_close) = find_matching_paren(body, chain) else {
+                    cursor = expect_close + 1;
+                    continue;
+                };
+                let args_text = &body[chain + 1..arg_close];
+                let args = split_top_level_args(args_text);
+                let call_base = format!("{}.calls[0]", lhs);
+
+                emitted.push(PredicateAtom {
+                    kind: if is_not { "eq" } else { "gte" }.to_string(),
+                    lhs: format!("{}.calls.len()", lhs),
+                    rhs: if is_not { "0".to_string() } else { "1".to_string() },
+                });
+
+                if let Some(first_arg) = args.first() {
+                    let normalized_arg = normalize_expr(first_arg);
+                    let object_arg = extract_object_like_arg(first_arg);
+                    if let Some(object_src) = object_arg {
+                        for (key, value) in parse_object_fields(&object_src) {
+                            let key_norm = normalize_expr(&key);
+                            let field_lhs = format!("{}.{}", call_base, key_norm);
+                            let value_norm = normalize_expr(&value);
+                            if value_norm.starts_with("expect.any(")
+                                || value_norm.starts_with("expectany(")
+                            {
+                                emitted.push(PredicateAtom {
+                                    kind: "is_present".to_string(),
+                                    lhs: field_lhs,
+                                    rhs: String::new(),
+                                });
+                            } else {
+                                emitted.push(PredicateAtom {
+                                    kind: "eq".to_string(),
+                                    lhs: field_lhs,
+                                    rhs: value_norm,
+                                });
+                            }
+                        }
+                    } else {
+                        emitted.push(PredicateAtom {
+                            kind: "eq".to_string(),
+                            lhs: format!("{}.args[0]", call_base),
+                            rhs: normalized_arg,
+                        });
+                    }
+                }
+
+                end_cursor = arg_close + 1;
+            }
+            "toMatchObject" => {
+                if body.as_bytes().get(chain).copied() != Some(b'(') {
+                    cursor = expect_close + 1;
+                    continue;
+                }
+                let Some(arg_close) = find_matching_paren(body, chain) else {
+                    cursor = expect_close + 1;
+                    continue;
+                };
+                let arg = first_argument(&body[chain + 1..arg_close]);
+                if let Some(object_src) = extract_object_like_arg(arg) {
+                    for (key, value) in parse_object_fields(&object_src) {
+                        emitted.push(PredicateAtom {
+                            kind: "eq".to_string(),
+                            lhs: format!("{}.{}", lhs, normalize_expr(&key)),
+                            rhs: normalize_expr(&value),
+                        });
+                    }
+                } else {
+                    emitted.push(PredicateAtom {
+                        kind: "contains".to_string(),
+                        lhs: lhs.clone(),
+                        rhs: normalize_expr(arg),
+                    });
+                }
+                end_cursor = arg_close + 1;
+            }
+            "toThrow" if is_rejects => {
+                if body.as_bytes().get(chain).copied() != Some(b'(') {
+                    cursor = expect_close + 1;
+                    continue;
+                }
+                let Some(arg_close) = find_matching_paren(body, chain) else {
+                    cursor = expect_close + 1;
+                    continue;
+                };
+                let arg = normalize_expr(first_argument(&body[chain + 1..arg_close]));
+                emitted.push(PredicateAtom {
+                    kind: "contains".to_string(),
+                    lhs: format!("{}.error", lhs),
+                    rhs: arg,
+                });
+                end_cursor = arg_close + 1;
             }
             _ => {
                 cursor = expect_close + 1;
                 continue;
             }
-        };
+        }
 
-        out.push(Predicate {
-            atom: PredicateAtom {
-                kind,
-                lhs: lhs_final,
-                rhs,
-            },
-            span: span_from_offset(file, src, body_offset + start),
-        });
+        for atom in emitted {
+            out.push(Predicate {
+                atom,
+                span: span_from_offset(file, src, body_offset + start),
+            });
+        }
         cursor = end_cursor.max(expect_close + 1);
     }
 
@@ -302,12 +490,38 @@ fn normalize_expr(input: &str) -> String {
         .filter(|c| !c.is_whitespace())
         .collect::<String>();
 
+    s = unwrap_vi_mocked(&s);
     s = s.replace("!.", ".");
     s = s.replace(".length", ".len()");
     s = s.replace("undefined", "none");
     s = s.replace("null", "none");
+    s = s.replace("expect.any(", "expectany(");
+    s = s.replace(".toisostring()", ".toiso()");
+    s = s.replace(".torfc3339()", ".toiso()");
+    s = strip_ts_casts(&s);
     s = s.replace('_', "");
     s.to_ascii_lowercase()
+}
+
+fn unwrap_vi_mocked(input: &str) -> String {
+    let re = Regex::new(r#"vi\.mocked\(\s*([^,\)]+?)(?:\s*,\s*[^)]*?)?\s*\)"#).expect("valid");
+    let mut current = input.to_string();
+    loop {
+        let next = re.replace_all(&current, "$1").to_string();
+        if next == current {
+            break current;
+        }
+        current = next;
+    }
+}
+
+fn strip_ts_casts(input: &str) -> String {
+    let mut s = input.to_string();
+    let re_as_obj = Regex::new(r"as\{[^}]*\}").expect("valid regex");
+    s = re_as_obj.replace_all(&s, "").to_string();
+    let re_as_simple = Regex::new(r"as[A-Za-z0-9_<>\[\]\|?:]+").expect("valid regex");
+    s = re_as_simple.replace_all(&s, "").to_string();
+    s
 }
 
 fn find_matching_brace(src: &str, open_idx: usize) -> Option<usize> {
@@ -561,6 +775,146 @@ fn first_argument(args: &str) -> &str {
         }
     }
     args.trim()
+}
+
+fn split_top_level_args(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+
+    for (idx, ch) in args.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double || in_backtick) {
+            escaped = true;
+            continue;
+        }
+        if !in_double && !in_backtick && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && !in_backtick && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && ch == '`' {
+            in_backtick = !in_backtick;
+            continue;
+        }
+        if in_single || in_double || in_backtick {
+            continue;
+        }
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            ',' if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 => {
+                out.push(args[start..idx].trim().to_string());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < args.len() {
+        out.push(args[start..].trim().to_string());
+    }
+    out
+}
+
+fn extract_object_like_arg(arg: &str) -> Option<String> {
+    let trimmed = arg.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        return Some(trimmed.to_string());
+    }
+    let object_containing_re =
+        Regex::new(r#"^\s*expect\s*\.\s*objectContaining\s*\((\{.*\})\)\s*$"#).expect("regex");
+    object_containing_re
+        .captures(trimmed)
+        .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+}
+
+fn parse_object_fields(object_src: &str) -> Vec<(String, String)> {
+    let src = object_src.trim();
+    let inner = src.strip_prefix('{').and_then(|s| s.strip_suffix('}'));
+    let Some(inner) = inner else { return vec![] };
+
+    let entries = split_top_level_args(inner);
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = split_field(&entry) {
+            out.push((k, v));
+        }
+    }
+    out
+}
+
+fn split_field(entry: &str) -> Option<(String, String)> {
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut escaped = false;
+
+    for (idx, ch) in entry.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double || in_backtick) {
+            escaped = true;
+            continue;
+        }
+        if !in_double && !in_backtick && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && !in_backtick && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && ch == '`' {
+            in_backtick = !in_backtick;
+            continue;
+        }
+        if in_single || in_double || in_backtick {
+            continue;
+        }
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            ':' if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 => {
+                let key = entry[..idx]
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string();
+                let val = entry[idx + 1..].trim().to_string();
+                return Some((key, val));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn span_from_offset(file: &Path, src: &str, offset: usize) -> SourceSpan {

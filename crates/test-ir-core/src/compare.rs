@@ -374,6 +374,26 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
         atom.kind = "is_present".to_string();
         atom.rhs.clear();
     }
+
+    if let Some((prefix_target, prefix_literal)) = parse_starts_with_call(&atom.lhs) {
+        if atom.kind == "eq" && atom.rhs == "true" {
+            atom.kind = "matches_regex".to_string();
+            atom.lhs = prefix_target;
+            atom.rhs = format!("/^{}/", prefix_literal);
+        } else if atom.kind == "eq" && atom.rhs == "false" {
+            atom.kind = "not_matches".to_string();
+            atom.lhs = prefix_target;
+            atom.rhs = format!("/^{}/", prefix_literal);
+        } else if atom.kind == "neq" && atom.rhs == "true" {
+            atom.kind = "not_matches".to_string();
+            atom.lhs = prefix_target;
+            atom.rhs = format!("/^{}/", prefix_literal);
+        } else if atom.kind == "neq" && atom.rhs == "false" {
+            atom.kind = "matches_regex".to_string();
+            atom.lhs = prefix_target;
+            atom.rhs = format!("/^{}/", prefix_literal);
+        }
+    }
     atom
 }
 
@@ -383,10 +403,17 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("::", "");
     s = s.replace('_', "");
     s = s.replace('&', "");
+    s = s.replace("*", "");
     s = s.replace(".length", ".len()");
     s = s.replace(".isempty()", ".len()==0");
     s = s.replace(".is_empty()", ".len()==0");
     s = s.replace("vec![", "[");
+    s = s.replace("vec<string>::new()", "[]");
+    s = s.replace("vec<string>new()", "[]");
+    s = s.replace("durationmilliseconds", "");
+    s = s.replace("torfc3339()", "toiso()");
+    s = s.replace("toisostring()", "toiso()");
+    s = strip_balanced_wrappers(&s);
 
     for pat in [
         r"\.expect\([^)]*\)",
@@ -400,10 +427,38 @@ fn normalize_predicate_expr(input: &str) -> String {
         r"\.clone\(\)",
         r"::\<[^>]*\>",
         r"collect\([^)]*\)",
+        r"as\{[^}]*\}",
+        r"as[a-z0-9_<>\[\]\|?:]+",
     ] {
         let re = Regex::new(pat).expect("valid regex");
         s = re.replace_all(&s, "").to_string();
     }
+
+    let re_and_then_suffix = Regex::new(r"\.andthen\(\|[^|]+\|.*\)$").expect("regex");
+    s = re_and_then_suffix.replace_all(&s, "").to_string();
+
+    let re_mock_calls = Regex::new(r"([a-z0-9\.]+)\.mock\.calls").expect("regex");
+    s = re_mock_calls.replace_all(&s, "$1.calls").to_string();
+    let re_nested_calls = Regex::new(r"([a-z0-9]+)\.([a-z0-9]+)\.calls").expect("regex");
+    s = re_nested_calls.replace_all(&s, "${2}calls").to_string();
+    let re_single_calls = Regex::new(r"\b([a-z0-9]+)\.calls").expect("regex");
+    s = re_single_calls.replace_all(&s, "${1}calls").to_string();
+    let re_call_double_index = Regex::new(r"([a-z0-9]+calls\[[0-9]+\])\[[0-9]+\]").expect("regex");
+    s = re_call_double_index.replace_all(&s, "$1").to_string();
+
+    let re_get_field = Regex::new(r#"([a-z0-9\.\[\]]+)\.get\("([a-z0-9]+)"\)"#).expect("regex");
+    s = re_get_field.replace_all(&s, "$1.$2").to_string();
+    let re_get_field_single_quote =
+        Regex::new(r#"([a-z0-9\.\[\]]+)\.get\('([a-z0-9]+)'\)"#).expect("regex");
+    s = re_get_field_single_quote
+        .replace_all(&s, "$1.$2")
+        .to_string();
+
+    s = s.replace(".tolowerc()", ".tolowercase()");
+    s = s.replace(".tolowercase()", ".tolowercase()");
+    s = s.replace("result.detailsas", "result.details");
+    s = s.replace("detailsas", "details");
+
     s
 }
 
@@ -417,6 +472,48 @@ fn parse_contains_call(lhs: &str) -> Option<(String, String)> {
     let container = caps.get(1)?.as_str().trim().to_string();
     let needle = caps.get(2)?.as_str().trim().to_string();
     Some((container, needle))
+}
+
+fn parse_starts_with_call(lhs: &str) -> Option<(String, String)> {
+    let re = Regex::new(r#"^(.+)\.startswith\((.+)\)$"#).expect("valid regex");
+    let caps = re.captures(lhs)?;
+    let target = caps.get(1)?.as_str().trim().to_string();
+    let mut prefix = caps.get(2)?.as_str().trim().to_string();
+    prefix = prefix.trim_matches('"').trim_matches('\'').to_string();
+    Some((target, prefix))
+}
+
+fn strip_balanced_wrappers(input: &str) -> String {
+    let mut s = input.to_string();
+    loop {
+        let trimmed = s.trim();
+        if trimmed.starts_with('(') && trimmed.ends_with(')') && has_balanced_outer_parens(trimmed)
+        {
+            s = trimmed[1..trimmed.len() - 1].to_string();
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+fn has_balanced_outer_parens(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    if bytes.first().copied() != Some(b'(') || bytes.last().copied() != Some(b')') {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (i, b) in bytes.iter().enumerate() {
+        match *b {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && i != bytes.len() - 1 {
+            return false;
+        }
+    }
+    depth == 0
 }
 
 fn fuzzy_pair_unmatched<'a>(
@@ -514,4 +611,48 @@ fn bigrams(s: &str) -> Vec<String> {
         out.push(format!("{}{}", chars[i], chars[i + 1]));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{canonicalize_predicate_atom, normalize_predicate_expr};
+    use crate::ir::PredicateAtom;
+
+    #[test]
+    fn normalize_expr_collapses_get_and_then_to_field_access() {
+        let normalized =
+            normalize_predicate_expr(r#"snapshot.get("timeout").and_then(|v| v.as_i64())"#);
+        assert_eq!(normalized, "snapshot.timeout");
+    }
+
+    #[test]
+    fn canonicalize_starts_with_bool_assertion_to_regex_match() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: r#"grant.grant_id.starts_with("grant")"#.to_string(),
+            rhs: "true".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "matches_regex");
+        assert_eq!(canonical.lhs, "grant.grantid");
+        assert_eq!(canonical.rhs, "/^grant/");
+    }
+
+    #[test]
+    fn normalize_expr_collapses_double_call_index_for_first_arg() {
+        let normalized = normalize_predicate_expr("mockExpand.calls[0][0].tokenCap");
+        assert_eq!(normalized, "mockexpandcalls[0].tokencap");
+    }
+
+    #[test]
+    fn normalize_expr_keeps_mock_target_for_call_metadata() {
+        assert_eq!(
+            normalize_predicate_expr("mockRetrieval.grep.calls.len()"),
+            "grepcalls.len()"
+        );
+        assert_eq!(
+            normalize_predicate_expr("mockRetrieval.grep.calls[0].conversationId"),
+            "grepcalls[0].conversationid"
+        );
+    }
 }

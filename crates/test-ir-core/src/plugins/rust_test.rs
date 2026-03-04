@@ -142,9 +142,45 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
 fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> Vec<Predicate> {
     let mut out = Vec::new();
     out.extend(parse_assert_eq_predicates(file, src, body, body_offset));
+    out.extend(parse_assert_ne_predicates(file, src, body, body_offset));
     out.extend(parse_assert_predicates(file, src, body, body_offset));
 
     out.sort_by_key(|p| (p.span.line, p.span.col));
+    out
+}
+
+fn parse_assert_ne_predicates(
+    file: &Path,
+    src: &str,
+    body: &str,
+    body_offset: usize,
+) -> Vec<Predicate> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(found) = body[cursor..].find("assert_ne!(") {
+        let start = cursor + found;
+        let open = start + "assert_ne!".len();
+        if body.as_bytes().get(open).copied() != Some(b'(') {
+            cursor = start + 1;
+            continue;
+        }
+        let Some(close) = find_matching_paren(body, open) else {
+            cursor = start + 1;
+            continue;
+        };
+        let args = &body[open + 1..close];
+        if let Some((lhs, rhs)) = split_top_level_comma(args) {
+            out.push(Predicate {
+                atom: PredicateAtom {
+                    kind: "neq".to_string(),
+                    lhs: normalize_expr(lhs),
+                    rhs: normalize_expr(first_macro_arg(rhs)),
+                },
+                span: span_from_offset(file, src, body_offset + start),
+            });
+        }
+        cursor = close + 1;
+    }
     out
 }
 
