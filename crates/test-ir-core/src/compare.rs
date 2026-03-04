@@ -2024,6 +2024,9 @@ fn normalize_sanitize_query_rhs(input: &str) -> String {
     }
     s = s.replace("\\\"", "\"");
     s = s.replace("\\\\", "\\");
+    s = s.replace("\\n", "\n");
+    s = s.replace("\\t", "\t");
+    s = s.replace("\\r", "\r");
     for _ in 0..2 {
         if s.len() >= 2
             && ((s.starts_with('"') && s.ends_with('"'))
@@ -2072,7 +2075,13 @@ fn normalize_sanitize_query_lhs(lhs: &str) -> String {
         return lhs.to_string();
     }
     let inner = &lhs["sanitizefts5query(".len()..lhs.len() - 1];
-    format!("sanitizefts5query({})", skeletonize_word_tokens(inner))
+    let mut normalized_inner = normalize_sanitize_query_rhs(inner);
+    if normalized_inner.trim().is_empty() {
+        normalized_inner.clear();
+    }
+    let skeletonized = skeletonize_word_tokens(&normalized_inner);
+    let escaped = skeletonized.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("sanitizefts5query(\"{escaped}\")")
 }
 
 fn skeletonize_word_tokens(input: &str) -> String {
@@ -2891,6 +2900,29 @@ mod tests {
         let canonical = canonicalize_predicate_atom(atom);
         assert_eq!(canonical.lhs, "sanitizefts5query(\"tok:tok\")");
         assert_eq!(canonical.rhs, "tok:tok\"\"tok");
+    }
+
+    #[test]
+    fn canonicalize_sanitize_query_lhs_unifies_quote_forms_and_whitespace_escapes() {
+        let quoted = canonicalize_predicate_atom(PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "sanitizefts5query('tok\"tok\"')".to_string(),
+            rhs: "\"tok\\\"\\\"tok\"".to_string(),
+        });
+        let escaped = canonicalize_predicate_atom(PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "sanitizefts5query(\"tok\\\"tok\\\"\")".to_string(),
+            rhs: "\"tok\\\"\\\"tok\"".to_string(),
+        });
+        assert_eq!(quoted.lhs, escaped.lhs);
+        assert_eq!(quoted.lhs, "sanitizefts5query(\"tok\\\"tok\\\"\")");
+
+        let whitespace = canonicalize_predicate_atom(PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "sanitizefts5query(\"   \\n\\t  \")".to_string(),
+            rhs: "\"\"".to_string(),
+        });
+        assert_eq!(whitespace.lhs, "sanitizefts5query(\"\")");
     }
 
     #[test]
