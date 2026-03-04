@@ -500,6 +500,8 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("vec<string>::new()", "[]");
     s = s.replace("vec<string>new()", "[]");
     s = s.replace("durationmilliseconds", "");
+    s = s.replace("mockexpandcalls", "expandcalls");
+    s = s.replace("completemockcalls", "completecalls");
     s = s.replace(".calls().len()", "calls.len()");
     s = s.replace(".andthen(value)", "");
     s = s.replace(".andthen(v)", "");
@@ -547,6 +549,23 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = re_get_field_single_quote
         .replace_all(&s, "$1.$2")
         .to_string();
+    let re_ts_map_projection =
+        Regex::new(r"([a-z0-9\.\[\]]+)\.map\(\([a-z0-9_]+\)=>[a-z0-9_]+\.([a-z0-9_]+)\)")
+            .expect("regex");
+    s = re_ts_map_projection
+        .replace_all(&s, "$1.mapfield($2)")
+        .to_string();
+    let re_rust_map_projection = Regex::new(
+        r"([a-z0-9\.\[\]]+)\.iter\(\)\.map\(\|[a-z0-9_]+\|[a-z0-9_]+\.([a-z0-9_]+)\)\.collect<vec<string>>\(\)",
+    )
+    .expect("regex");
+    s = re_rust_map_projection
+        .replace_all(&s, "$1.mapfield($2)")
+        .to_string();
+    let re_result_re_alias = Regex::new(r"^r[0-9]+\.re$").expect("regex");
+    if re_result_re_alias.is_match(&s) {
+        s = "result.re".to_string();
+    }
 
     s = s.replace(".tolowerc()", ".tolowercase()");
     s = s.replace(".tolowercase()", ".tolowercase()");
@@ -963,6 +982,33 @@ mod tests {
         assert_eq!(
             normalize_predicate_expr("callCount"),
             "callgatewaymockcalls.len()"
+        );
+    }
+
+    #[test]
+    fn normalize_expr_maps_mock_expand_aliases_and_result_re() {
+        assert_eq!(
+            normalize_predicate_expr("mockExpandCalls.len()"),
+            "expandcalls.len()"
+        );
+        assert_eq!(
+            normalize_predicate_expr("completeMockCalls.len()"),
+            "completecalls.len()"
+        );
+        assert_eq!(normalize_predicate_expr("r1.re"), "result.re");
+    }
+
+    #[test]
+    fn normalize_expr_unifies_ts_and_rust_map_projection_forms() {
+        assert_eq!(
+            normalize_predicate_expr("stored.map((message)=>message.content)"),
+            "stored.mapfield(content)"
+        );
+        assert_eq!(
+            normalize_predicate_expr(
+                "stored.iter().map(|message|message.content).collect<vec<string>>()"
+            ),
+            "stored.mapfield(content)"
         );
     }
 }
