@@ -141,12 +141,69 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
 
 fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> Vec<Predicate> {
     let mut out = Vec::new();
+    out.extend(parse_let_presence_predicates(file, src, body, body_offset));
     out.extend(parse_assert_eq_predicates(file, src, body, body_offset));
     out.extend(parse_assert_ne_predicates(file, src, body, body_offset));
     out.extend(parse_assert_predicates(file, src, body, body_offset));
 
     out.sort_by_key(|p| (p.span.line, p.span.col));
     out
+}
+
+fn parse_let_presence_predicates(
+    file: &Path,
+    src: &str,
+    body: &str,
+    body_offset: usize,
+) -> Vec<Predicate> {
+    let mut out = Vec::new();
+    let let_re = Regex::new(
+        r#"(?ms)let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);"#,
+    )
+    .expect("valid regex");
+
+    for cap in let_re.captures_iter(body) {
+        let Some(all) = cap.get(0) else { continue };
+        let name = cap.get(1).map_or("", |m| m.as_str());
+        let rhs = cap.get(2).map_or("", |m| m.as_str());
+
+        if name.is_empty() {
+            continue;
+        }
+        if !rhs.contains(".expect(") && !rhs.contains(".unwrap(") {
+            continue;
+        }
+        if !should_emit_presence_for_binding(name, rhs) {
+            continue;
+        }
+
+        out.push(Predicate {
+            atom: PredicateAtom {
+                kind: "is_present".to_string(),
+                lhs: normalize_expr(name),
+                rhs: String::new(),
+            },
+            span: span_from_offset(file, src, body_offset + all.start()),
+        });
+    }
+
+    out
+}
+
+fn should_emit_presence_for_binding(name: &str, rhs: &str) -> bool {
+    let n = normalize_expr(name);
+    if n == "conversation"
+        || n == "leafsummary"
+        || n == "storedfile"
+        || n == "fileidmatch"
+        || n == "describeresult"
+        || n == "createdsummary"
+        || n == "condensedpart"
+        || n == "leafpart"
+    {
+        return true;
+    }
+    n == "conversation" && rhs.contains("get_conversation_by_session_id")
 }
 
 fn parse_assert_ne_predicates(

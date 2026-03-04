@@ -98,3 +98,24 @@ fn not_equal() {
     let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
     assert!(atoms.iter().any(|a| a.kind == "neq" && a.lhs == "value" && a.rhs == "5"));
 }
+
+#[test]
+fn rust_let_expect_binding_emits_presence_predicate() {
+    let suite = compile_rust(
+        r#"#[test]
+fn presence_from_expect_binding() {
+    let conversation = store
+        .get_conversation_by_session_id("abc")
+        .expect("ok")
+        .expect("exists");
+    assert_eq!(conversation.id, 1);
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms.iter().any(|a| {
+        a.kind == "is_present" && a.lhs == "conversation" && a.rhs.is_empty()
+    }));
+}
