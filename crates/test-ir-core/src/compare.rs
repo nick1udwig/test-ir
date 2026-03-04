@@ -589,6 +589,11 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
     if let Some(normalized_literal) = normalize_quoted_string_literal(&atom.rhs) {
         atom.rhs = normalized_literal;
     }
+    if (atom.kind == "contains" || atom.kind == "not_contains")
+        && let Some(word) = parse_simple_regex_word_literal(&atom.rhs)
+    {
+        atom.rhs = format!("\"{word}\"");
+    }
     if atom.kind == "matches_regex" || atom.kind == "not_matches" {
         atom.rhs = normalize_regex_literal(&atom.rhs);
     }
@@ -1294,6 +1299,9 @@ fn normalize_predicate_expr(input: &str) -> String {
     }
     if let Some(unwrapped) = unwrap_valuestring_call(&s) {
         s = unwrapped;
+        if let Some(canonical) = canonicalize_interpolated_string_expr(&s) {
+            s = canonical;
+        }
     }
     if let Some(unwrapped) = unwrap_rust_raw_string(&s) {
         s = unwrapped;
@@ -1366,6 +1374,8 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("completecalls", "expandcalls");
     s = s.replace("callgatewaymockcalls", "expandcalls");
     s = s.replace("summarizetextcalls.len()", "expandcalls.len()");
+    let re_vec_generic_new = Regex::new(r"vec<[a-z0-9_]+>new\(\)").expect("regex");
+    s = re_vec_generic_new.replace_all(&s, "[]").to_string();
 
     let re_get_field = Regex::new(r#"([a-z0-9\.\[\]]+)\.get\("([a-z0-9]+)"\)"#).expect("regex");
     s = re_get_field.replace_all(&s, "$1.$2").to_string();
@@ -1388,6 +1398,11 @@ fn normalize_predicate_expr(input: &str) -> String {
         .to_string();
     s = s.replace(".()", "");
     s = collapse_rust_and_then_chain(&s);
+    let re_asarray_first_type = Regex::new(
+        r"^([a-z0-9\.\[\]]+\.content\.asarray\(\))\.andthen\(\|[a-z0-9_]+\|\s*[a-z0-9_]+\.first\(\)\)\.type$",
+    )
+    .expect("regex");
+    s = re_asarray_first_type.replace_all(&s, "$1").to_string();
     let re_ts_map_projection =
         Regex::new(r"([a-z0-9\.\[\]]+)\.map\(\([a-z0-9_]+\)=>[a-z0-9_]+\.([a-z0-9_]+)\)")
             .expect("regex");
@@ -1898,6 +1913,26 @@ fn normalize_regex_literal(input: &str) -> String {
         .replace("\\{", "{")
         .replace("\\}", "}");
     format!("/{body}/{flags}")
+}
+
+fn parse_simple_regex_word_literal(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') || trimmed.len() < 3 {
+        return None;
+    }
+    let tail = trimmed[1..].rfind('/')?;
+    let close = 1 + tail;
+    let body = &trimmed[1..close];
+    let flags = &trimmed[close + 1..];
+    if !flags.chars().all(|c| c == 'i' || c == 'm' || c == 's' || c == 'u' || c == 'g') {
+        return None;
+    }
+    let word_re = Regex::new(r"^[a-z0-9_]+$").expect("regex");
+    if word_re.is_match(body) {
+        Some(body.to_string())
+    } else {
+        None
+    }
 }
 
 fn collapse_rust_and_then_chain(input: &str) -> String {
@@ -2652,6 +2687,7 @@ mod tests {
             "expandcalls.len()"
         );
         assert_eq!(normalize_predicate_expr("r1.re"), "result.re");
+        assert_eq!(normalize_predicate_expr("Vec::<AgentMessage>::new()"), "[]");
     }
 
     #[test]
@@ -2705,6 +2741,10 @@ mod tests {
         assert_eq!(
             normalize_predicate_expr("format!(\\\".openclaw/lcm-files/{}/\\\",conversation.conversationid)"),
             "fmt(.openclaw/lcm-files/|conversation.conversationid|/)"
+        );
+        assert_eq!(
+            normalize_predicate_expr("valueString(format!(\"turn0{}\", \"x\".repeat(396)))"),
+            "fmt(turn0|\"x\".repeat(396)|)"
         );
     }
 
@@ -3361,6 +3401,12 @@ mod tests {
             normalize_predicate_expr("r#\\\"{\\\"type\\\":\\\"text\\\"\\\"#"),
             "\"{\"type\":\"text\"\""
         );
+        assert_eq!(
+            normalize_predicate_expr(
+                "assembled.messages[1].content.as_array().and_then(|a| a.first()).and_then(|b| b.get(\"type\")).and_then(Value::as_str)"
+            ),
+            "assembled.messages[1].content.asarray()"
+        );
     }
 
     #[test]
@@ -3374,6 +3420,18 @@ mod tests {
         assert_eq!(canonical.kind, "contains");
         assert_eq!(canonical.lhs, "error");
         assert_eq!(canonical.rhs, "\"timedout\"");
+    }
+
+    #[test]
+    fn canonicalize_contains_with_simple_regex_rhs_to_word_literal() {
+        let atom = PredicateAtom {
+            kind: "contains".to_string(),
+            lhs: "error".to_string(),
+            rhs: "/budgetexhausted/i".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "contains");
+        assert_eq!(canonical.rhs, "\"budgetexhausted\"");
     }
 
     #[test]
