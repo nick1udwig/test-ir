@@ -84,6 +84,24 @@ it("type", () => {
 }
 
 #[test]
+fn ts_scalar_const_binding_is_resolved_for_matcher_rhs() {
+    let suite = compile_ts(
+        r#"import { expect, it } from "vitest";
+it("scalar binding", () => {
+  const expected = "HEARTBEAT_OK";
+  expect(result.content).toBe(expected);
+});
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms.iter().any(|a| {
+        a.kind == "eq" && a.lhs == "result.content" && a.rhs == "\"heartbeatok\""
+    }));
+}
+
+#[test]
 fn ts_string_literals_starting_with_as_are_preserved() {
     let suite = compile_ts(
         r#"import { expect, it } from "vitest";
@@ -224,6 +242,42 @@ fn not_equal() {
     assert_eq!(suite.tests.len(), 1);
     let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
     assert!(atoms.iter().any(|a| a.kind == "neq" && a.lhs == "value" && a.rhs == "5"));
+}
+
+#[test]
+fn rust_scalar_let_binding_is_resolved_for_assert_eq_rhs() {
+    let suite = compile_rust(
+        r#"#[test]
+fn scalar_binding_rhs() {
+    let expected = "heartbeat_ok";
+    assert_eq!(message.content, expected);
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms.iter().any(|a| {
+        a.kind == "eq" && a.lhs == "message.content" && a.rhs == "\"heartbeatok\""
+    }));
+}
+
+#[test]
+fn rust_scalar_let_binding_with_to_string_is_resolved_for_assert_eq_rhs() {
+    let suite = compile_rust(
+        r#"#[test]
+fn scalar_binding_rhs_to_string() {
+    let expected = "sum_leaf_abc123".to_string();
+    assert_eq!(result.id, expected);
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms.iter().any(|a| {
+        a.kind == "eq" && a.lhs == "result.id" && a.rhs == "\"sumleafabc123\""
+    }));
 }
 
 #[test]

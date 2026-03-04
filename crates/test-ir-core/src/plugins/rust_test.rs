@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -174,11 +175,30 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
 
 fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> Vec<Predicate> {
     let mut out = Vec::new();
+    let scalar_bindings = collect_simple_let_scalar_bindings(body);
     out.extend(parse_let_presence_predicates(file, src, body, body_offset));
     out.extend(parse_match_variant_predicates(file, src, body, body_offset));
-    out.extend(parse_assert_eq_predicates(file, src, body, body_offset));
-    out.extend(parse_assert_ne_predicates(file, src, body, body_offset));
-    out.extend(parse_assert_predicates(file, src, body, body_offset));
+    out.extend(parse_assert_eq_predicates(
+        file,
+        src,
+        body,
+        body_offset,
+        &scalar_bindings,
+    ));
+    out.extend(parse_assert_ne_predicates(
+        file,
+        src,
+        body,
+        body_offset,
+        &scalar_bindings,
+    ));
+    out.extend(parse_assert_predicates(
+        file,
+        src,
+        body,
+        body_offset,
+        &scalar_bindings,
+    ));
 
     out.sort_by_key(|p| (p.span.line, p.span.col));
     out
@@ -242,11 +262,84 @@ fn should_emit_presence_for_binding(name: &str, rhs: &str) -> bool {
             || rhs.contains("get_or_create_conversation"))
 }
 
+fn collect_simple_let_scalar_bindings(body: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let re = Regex::new(r#"(?m)\blet\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;\n]+)\s*;"#)
+        .expect("regex");
+    for caps in re.captures_iter(body) {
+        let Some(name) = caps.get(1) else {
+            continue;
+        };
+        let Some(value) = caps.get(2) else {
+            continue;
+        };
+        let raw = value.as_str().trim();
+        if let Some(normalized) = normalize_scalar_binding_value(raw) {
+            out.insert(name.as_str().to_string(), normalized);
+        }
+    }
+    out
+}
+
+fn normalize_scalar_binding_value(value: &str) -> Option<String> {
+    let v = value.trim();
+    if is_simple_scalar_literal_expr(v) {
+        return Some(v.to_string());
+    }
+    for suffix in [".to_string()", ".to_owned()"] {
+        if let Some(inner) = v.strip_suffix(suffix) {
+            let inner = inner.trim();
+            if is_simple_scalar_literal_expr(inner) {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    let re_string_from = Regex::new(r#"^String::from\((.+)\)$"#).expect("regex");
+    if let Some(caps) = re_string_from.captures(v) {
+        let inner = caps.get(1)?.as_str().trim();
+        if is_simple_scalar_literal_expr(inner) {
+            return Some(inner.to_string());
+        }
+    }
+    None
+}
+
+fn is_simple_scalar_literal_expr(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() {
+        return false;
+    }
+    if (v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')) {
+        return true;
+    }
+    if v.starts_with("r#\"") && v.ends_with("\"#") {
+        return true;
+    }
+    if matches!(v, "true" | "false" | "None") {
+        return true;
+    }
+    let num_re = Regex::new(r"^-?[0-9][0-9_]*(?:\.[0-9_]+)?$").expect("regex");
+    num_re.is_match(v)
+}
+
+fn resolve_bound_scalar_literal(expr: &str, bindings: &HashMap<String, String>) -> String {
+    let trimmed = expr.trim();
+    let re_ident = Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("regex");
+    if !re_ident.is_match(trimmed) {
+        return trimmed.to_string();
+    }
+    bindings
+        .get(trimmed)
+        .cloned()
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
 fn parse_assert_ne_predicates(
     file: &Path,
     src: &str,
     body: &str,
     body_offset: usize,
+    scalar_bindings: &HashMap<String, String>,
 ) -> Vec<Predicate> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
@@ -263,11 +356,13 @@ fn parse_assert_ne_predicates(
         };
         let args = &body[open + 1..close];
         if let Some((lhs, rhs)) = split_top_level_comma(args) {
+            let rhs_raw = first_macro_arg(rhs);
+            let rhs_resolved = resolve_bound_scalar_literal(rhs_raw, scalar_bindings);
             out.push(Predicate {
                 atom: PredicateAtom {
                     kind: "neq".to_string(),
                     lhs: normalize_expr(lhs),
-                    rhs: normalize_expr(first_macro_arg(rhs)),
+                    rhs: normalize_expr(&rhs_resolved),
                 },
                 span: span_from_offset(file, src, body_offset + start),
             });
@@ -282,6 +377,7 @@ fn parse_assert_eq_predicates(
     src: &str,
     body: &str,
     body_offset: usize,
+    scalar_bindings: &HashMap<String, String>,
 ) -> Vec<Predicate> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
@@ -300,7 +396,8 @@ fn parse_assert_eq_predicates(
         if let Some((lhs, rhs)) = split_top_level_comma(args) {
             let lhs_norm = normalize_expr(lhs);
             let rhs_first = first_macro_arg(rhs);
-            let rhs_norm = normalize_expr(rhs_first);
+            let rhs_resolved = resolve_bound_scalar_literal(rhs_first, scalar_bindings);
+            let rhs_norm = normalize_expr(&rhs_resolved);
             out.push(Predicate {
                 atom: PredicateAtom {
                     kind: "eq".to_string(),
@@ -310,7 +407,7 @@ fn parse_assert_eq_predicates(
                 span: span_from_offset(file, src, body_offset + start),
             });
 
-            if let Some(fields) = parse_struct_literal_fields(rhs_first) {
+            if let Some(fields) = parse_struct_literal_fields(&rhs_resolved) {
                 for (field, value) in fields {
                     out.push(Predicate {
                         atom: PredicateAtom {
@@ -477,6 +574,7 @@ fn parse_assert_predicates(
     src: &str,
     body: &str,
     body_offset: usize,
+    scalar_bindings: &HashMap<String, String>,
 ) -> Vec<Predicate> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
@@ -493,7 +591,13 @@ fn parse_assert_predicates(
         };
         let args = &body[open + 1..close];
         let cond = first_macro_arg(args).trim();
-        if let Some(pred) = parse_assert_condition(cond, file, src, body_offset + start) {
+        if let Some(pred) = parse_assert_condition(
+            cond,
+            file,
+            src,
+            body_offset + start,
+            scalar_bindings,
+        ) {
             out.push(pred);
         }
         cursor = close + 1;
@@ -782,72 +886,80 @@ fn parse_assert_condition(
     file: &Path,
     src: &str,
     absolute_offset: usize,
+    scalar_bindings: &HashMap<String, String>,
 ) -> Option<Predicate> {
     if let Some((lhs, rhs)) = split_top_level_operator(cond, ">=") {
+        let rhs = resolve_bound_scalar_literal(rhs, scalar_bindings);
         return Some(Predicate {
             atom: PredicateAtom {
                 kind: "gte".to_string(),
                 lhs: normalize_expr(lhs),
-                rhs: normalize_expr(rhs),
+                rhs: normalize_expr(&rhs),
             },
             span: span_from_offset(file, src, absolute_offset),
         });
     }
     if let Some((lhs, rhs)) = split_top_level_operator(cond, "<=") {
+        let rhs = resolve_bound_scalar_literal(rhs, scalar_bindings);
         return Some(Predicate {
             atom: PredicateAtom {
                 kind: "lte".to_string(),
                 lhs: normalize_expr(lhs),
-                rhs: normalize_expr(rhs),
+                rhs: normalize_expr(&rhs),
             },
             span: span_from_offset(file, src, absolute_offset),
         });
     }
     if let Some((lhs, rhs)) = split_top_level_operator(cond, ">") {
+        let rhs = resolve_bound_scalar_literal(rhs, scalar_bindings);
         return Some(Predicate {
             atom: PredicateAtom {
                 kind: "gt".to_string(),
                 lhs: normalize_expr(lhs),
-                rhs: normalize_expr(rhs),
+                rhs: normalize_expr(&rhs),
             },
             span: span_from_offset(file, src, absolute_offset),
         });
     }
     if let Some((lhs, rhs)) = split_top_level_operator(cond, "<") {
+        let rhs = resolve_bound_scalar_literal(rhs, scalar_bindings);
         return Some(Predicate {
             atom: PredicateAtom {
                 kind: "lt".to_string(),
                 lhs: normalize_expr(lhs),
-                rhs: normalize_expr(rhs),
+                rhs: normalize_expr(&rhs),
             },
             span: span_from_offset(file, src, absolute_offset),
         });
     }
     if let Some((lhs, rhs)) = split_top_level_operator(cond, "==") {
+        let rhs = resolve_bound_scalar_literal(rhs, scalar_bindings);
         return Some(Predicate {
             atom: PredicateAtom {
                 kind: "eq".to_string(),
                 lhs: normalize_expr(lhs),
-                rhs: normalize_expr(rhs),
+                rhs: normalize_expr(&rhs),
             },
             span: span_from_offset(file, src, absolute_offset),
         });
     }
     if let Some((lhs, rhs)) = split_top_level_operator(cond, "!=") {
+        let rhs = resolve_bound_scalar_literal(rhs, scalar_bindings);
         return Some(Predicate {
             atom: PredicateAtom {
                 kind: "neq".to_string(),
                 lhs: normalize_expr(lhs),
-                rhs: normalize_expr(rhs),
+                rhs: normalize_expr(&rhs),
             },
             span: span_from_offset(file, src, absolute_offset),
         });
     }
     if let Some(stripped) = cond.trim().strip_prefix('!') {
+        let stripped = resolve_bound_scalar_literal(stripped, scalar_bindings);
         return Some(Predicate {
             atom: PredicateAtom {
                 kind: "eq".to_string(),
-                lhs: normalize_expr(stripped),
+                lhs: normalize_expr(&stripped),
                 rhs: "false".to_string(),
             },
             span: span_from_offset(file, src, absolute_offset),
@@ -875,16 +987,18 @@ fn parse_assert_condition(
     }
 
     if let Some((lhs, rhs)) = split_top_level_method_call(cond, "contains") {
+        let rhs = resolve_bound_scalar_literal(rhs, scalar_bindings);
         return Some(Predicate {
             atom: PredicateAtom {
                 kind: "contains".to_string(),
                 lhs: normalize_expr(lhs),
-                rhs: normalize_expr(rhs),
+                rhs: normalize_expr(&rhs),
             },
             span: span_from_offset(file, src, absolute_offset),
         });
     }
 
+    let _ = scalar_bindings;
     Some(Predicate {
         atom: PredicateAtom {
             kind: "eq".to_string(),

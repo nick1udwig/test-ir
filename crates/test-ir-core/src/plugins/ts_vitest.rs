@@ -205,6 +205,7 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
     let mut out = Vec::new();
     let object_bindings = collect_const_object_bindings(body);
     let call_object_bindings = collect_const_call_object_bindings(body);
+    let scalar_bindings = collect_const_scalar_bindings(body);
     let mut cursor = 0usize;
     while let Some(found) = body[cursor..].find("expect(") {
         let start = cursor + found;
@@ -282,6 +283,7 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 };
                 let args = &body[chain + 1..arg_close];
                 let arg = first_argument(args);
+                let arg_resolved = resolve_bound_scalar_literal(arg, &scalar_bindings);
                 let mut lhs_final = lhs.clone();
                 if (matcher == "toBe" || matcher == "toEqual") && !is_not {
                     if let Some(object_src) = extract_object_like_arg(arg)
@@ -350,7 +352,7 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 emitted.push(PredicateAtom {
                     kind: kind.to_string(),
                     lhs: lhs_final,
-                    rhs: normalize_expr(arg),
+                    rhs: normalize_expr(&arg_resolved),
                 });
                 end_cursor = arg_close + 1;
             }
@@ -379,7 +381,8 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                     cursor = expect_close + 1;
                     continue;
                 };
-                let arg = normalize_expr(first_argument(&body[chain + 1..arg_close]));
+                let arg_raw = first_argument(&body[chain + 1..arg_close]);
+                let arg = normalize_expr(&resolve_bound_scalar_literal(arg_raw, &scalar_bindings));
                 emitted.push(PredicateAtom {
                     kind: if is_not {
                         "neq".to_string()
@@ -403,7 +406,9 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                             cursor = expect_close + 1;
                             continue;
                         };
-                        let arg = normalize_expr(first_argument(&body[chain + 1..arg_close]));
+                        let arg_raw = first_argument(&body[chain + 1..arg_close]);
+                        let arg =
+                            normalize_expr(&resolve_bound_scalar_literal(arg_raw, &scalar_bindings));
                         emitted.push(PredicateAtom {
                             kind: if is_not { "neq" } else { "eq" }.to_string(),
                             lhs: call_len_lhs,
@@ -456,7 +461,9 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 });
 
                 if let Some(first_arg) = args.first() {
-                    let normalized_arg = normalize_expr(first_arg);
+                    let first_arg_resolved =
+                        resolve_bound_scalar_literal(first_arg, &scalar_bindings);
+                    let normalized_arg = normalize_expr(&first_arg_resolved);
                     let object_arg = extract_object_like_arg(first_arg);
                     if let Some(object_src) = object_arg {
                         for (key, value) in parse_object_fields(&object_src) {
@@ -500,6 +507,7 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                     continue;
                 };
                 let arg = first_argument(&body[chain + 1..arg_close]);
+                let arg_resolved = resolve_bound_scalar_literal(arg, &scalar_bindings);
                 if let Some(object_src) = extract_object_like_arg(arg)
                     .or_else(|| {
                         resolve_bound_object_literal(arg, &object_bindings, &call_object_bindings)
@@ -516,7 +524,7 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                     emitted.push(PredicateAtom {
                         kind: "contains".to_string(),
                         lhs: lhs.clone(),
-                        rhs: normalize_expr(arg),
+                        rhs: normalize_expr(&arg_resolved),
                     });
                 }
                 end_cursor = arg_close + 1;
@@ -530,7 +538,8 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                     cursor = expect_close + 1;
                     continue;
                 };
-                let arg = normalize_expr(first_argument(&body[chain + 1..arg_close]));
+                let arg_raw = first_argument(&body[chain + 1..arg_close]);
+                let arg = normalize_expr(&resolve_bound_scalar_literal(arg_raw, &scalar_bindings));
                 emitted.push(PredicateAtom {
                     kind: "contains".to_string(),
                     lhs: format!("{}.error", lhs),
@@ -949,6 +958,25 @@ fn collect_const_object_bindings(body: &str) -> HashMap<String, String> {
     out
 }
 
+fn collect_const_scalar_bindings(body: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let re = Regex::new(r#"(?m)\bconst\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;\n]+)\s*;"#)
+        .expect("regex");
+    for caps in re.captures_iter(body) {
+        let Some(name) = caps.get(1) else {
+            continue;
+        };
+        let Some(value) = caps.get(2) else {
+            continue;
+        };
+        let raw = value.as_str().trim();
+        if is_scalar_literal_expr(raw) {
+            out.insert(name.as_str().to_string(), raw.to_string());
+        }
+    }
+    out
+}
+
 fn collect_const_call_object_bindings(body: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let re = Regex::new(
@@ -1015,6 +1043,18 @@ fn resolve_bound_object_literal(
         .or_else(|| call_bindings.get(trimmed).cloned())
 }
 
+fn resolve_bound_scalar_literal(arg: &str, bindings: &HashMap<String, String>) -> String {
+    let trimmed = arg.trim();
+    let re_ident = Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("regex");
+    if !re_ident.is_match(trimmed) {
+        return trimmed.to_string();
+    }
+    bindings
+        .get(trimmed)
+        .cloned()
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
 fn is_scalar_literal_expr(value: &str) -> bool {
     let v = value.trim();
     if v.is_empty() {
@@ -1024,6 +1064,9 @@ fn is_scalar_literal_expr(value: &str) -> bool {
         return true;
     }
     if v.starts_with('\'') && v.ends_with('\'') {
+        return true;
+    }
+    if v.starts_with('`') && v.ends_with('`') && !v.contains("${") {
         return true;
     }
     if matches!(v, "true" | "false" | "null" | "undefined") {
