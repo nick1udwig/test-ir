@@ -599,7 +599,7 @@ fn is_redundant_derived_presence_predicate(
 }
 
 fn is_ignorable_presence_scaffold(atom: &PredicateAtom) -> bool {
-    atom.kind == "is_present" && atom.lhs == "conversation"
+    atom.kind == "is_present" && (atom.lhs == "conversation" || atom.lhs == "rawmessage")
 }
 
 fn is_stricter_predicate(ground: &PredicateAtom, derived: &PredicateAtom) -> bool {
@@ -2896,6 +2896,13 @@ mod tests {
             rhs: String::new(),
         };
         assert!(is_ignorable_presence_scaffold(&atom));
+
+        let raw = PredicateAtom {
+            kind: "is_present".to_string(),
+            lhs: "rawmessage".to_string(),
+            rhs: String::new(),
+        };
+        assert!(is_ignorable_presence_scaffold(&raw));
 
         let non_scaffold = PredicateAtom {
             kind: "is_present".to_string(),
