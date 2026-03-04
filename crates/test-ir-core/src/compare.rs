@@ -615,6 +615,22 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
         }
     }
 
+    if atom.lhs == "hassummary" {
+        let make_present = (atom.kind == "eq" && atom.rhs == "true")
+            || (atom.kind == "neq" && atom.rhs == "false");
+        let make_absent = (atom.kind == "eq" && atom.rhs == "false")
+            || (atom.kind == "neq" && atom.rhs == "true");
+        if make_present {
+            atom.kind = "is_present".to_string();
+            atom.lhs = "condensedcount".to_string();
+            atom.rhs.clear();
+        } else if make_absent {
+            atom.kind = "is_absent".to_string();
+            atom.lhs = "condensedcount".to_string();
+            atom.rhs.clear();
+        }
+    }
+
     if let Some((inner, ty)) = parse_is_type_call(&atom.lhs) {
         let rhs = atom.rhs.as_str();
         if atom.kind == "eq" && rhs == "true" {
@@ -947,6 +963,8 @@ fn normalize_predicate_expr(input: &str) -> String {
 
     let re_and_then_suffix = Regex::new(r"\.andthen\(\|[^|]+\|.*\)$").expect("regex");
     s = re_and_then_suffix.replace_all(&s, "").to_string();
+    let re_extract_message_text = Regex::new(r"^extractmessagetext\((.+)\)$").expect("regex");
+    s = re_extract_message_text.replace_all(&s, "$1").to_string();
 
     let re_parenthesized_index = Regex::new(r"^\(([a-z0-9\.\[\]]+)\)\[([0-9]+)\]").expect("regex");
     s = re_parenthesized_index.replace_all(&s, "$1[$2]").to_string();
@@ -1040,6 +1058,7 @@ fn normalize_predicate_expr(input: &str) -> String {
         "content" => "messages[0].content".to_string(),
         "err" => "error".to_string(),
         "last" => "lastagentmessage".to_string(),
+        "lastcontent" => "lastagentmessage".to_string(),
         "status" => "result.status".to_string(),
         "reason" => "result.reason".to_string(),
         "firstsource" => "firstsourcetext".to_string(),
@@ -1071,6 +1090,10 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("createdsummary.", "created.");
     s = s.replace("delegatedcontext.", "delegated.");
     s = s.replace("delegatedkey", "delegatedsessionkey");
+    s = s.replace("describeresult.", "result.");
+    s = s.replace("lastmsgcontent", "lastcontent");
+    let re_msg_dot = Regex::new(r"\bmsg\.").expect("regex");
+    s = re_msg_dot.replace_all(&s, "message.").to_string();
     s = s.replace("storedmessages[", "messages[");
     s = s.replace("storedmessages.len()", "messages.len()");
     if s == "storedmessages" {
@@ -1710,6 +1733,10 @@ mod tests {
             ),
             "msgs.mapfield(messageid)"
         );
+        assert_eq!(
+            normalize_predicate_expr("extractMessageText(lastMsgContent)"),
+            "lastcontent"
+        );
     }
 
     #[test]
@@ -1849,6 +1876,10 @@ mod tests {
         );
         assert_eq!(
             normalize_predicate_expr("summary.content"),
+            "result.summary.content"
+        );
+        assert_eq!(
+            normalize_predicate_expr("describeResult.summary.content"),
             "result.summary.content"
         );
         assert_eq!(normalize_predicate_expr("content"), "messages[0].content");
@@ -2054,6 +2085,19 @@ mod tests {
         assert_eq!(canonical.kind, "contains");
         assert_eq!(canonical.lhs, "error");
         assert_eq!(canonical.rhs, "\"authorizationfailed\"");
+    }
+
+    #[test]
+    fn canonicalize_has_summary_bool_to_condensedcount_presence() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "hasSummary".to_string(),
+            rhs: "true".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "is_present");
+        assert_eq!(canonical.lhs, "condensedcount");
+        assert!(canonical.rhs.is_empty());
     }
 
     #[test]
