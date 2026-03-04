@@ -399,15 +399,22 @@ fn compare_predicates(
 }
 
 fn is_stricter_predicate(ground: &PredicateAtom, derived: &PredicateAtom) -> bool {
+    if ground.kind == "is_present" {
+        if !is_presence_refinement_lhs(&ground.lhs, &derived.lhs) {
+            return false;
+        }
+        return match derived.kind.as_str() {
+            "is_present" => true,
+            "eq" => !derived.rhs.is_empty() && !is_absent_literal(&derived.rhs),
+            "neq" => !is_absent_literal(&derived.rhs),
+            "contains" | "not_contains" | "matches_regex" | "not_matches" => true,
+            "gt" | "gte" | "lt" | "lte" => true,
+            _ => false,
+        };
+    }
+
     if ground.lhs != derived.lhs {
         return false;
-    }
-    if ground.kind == "is_present"
-        && derived.kind == "eq"
-        && !derived.rhs.is_empty()
-        && !is_absent_literal(&derived.rhs)
-    {
-        return true;
     }
 
     let g_num = ground.rhs.parse::<i64>().ok();
@@ -419,6 +426,14 @@ fn is_stricter_predicate(ground: &PredicateAtom, derived: &PredicateAtom) -> boo
         ("lt", "eq", Some(g), Some(d)) => d < g,
         _ => false,
     }
+}
+
+fn is_presence_refinement_lhs(ground_lhs: &str, derived_lhs: &str) -> bool {
+    if ground_lhs == derived_lhs {
+        return true;
+    }
+    derived_lhs.starts_with(&format!("{ground_lhs}."))
+        || derived_lhs.starts_with(&format!("{ground_lhs}["))
 }
 
 fn derived_extra_severity(policy: ComparePolicy) -> Severity {
@@ -550,6 +565,19 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
         }
     }
 
+    if atom.lhs.ends_with(".tolowercase()") {
+        atom.lhs = atom
+            .lhs
+            .trim_end_matches(".tolowercase()")
+            .to_string();
+    }
+    if atom.lhs == "err" {
+        atom.lhs = "error".to_string();
+    }
+    if atom.lhs == "last" {
+        atom.lhs = "lastagentmessage".to_string();
+    }
+
     if atom.kind == "eq" && is_absent_literal(&atom.rhs) {
         atom.kind = "is_absent".to_string();
         atom.rhs.clear();
@@ -568,6 +596,16 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
         atom.rhs.clear();
     }
 
+    if atom.kind == "eq" {
+        if let Some(needle) = parse_expect_string_containing_rhs(&atom.rhs) {
+            atom.kind = "contains".to_string();
+            atom.rhs = needle;
+        } else if let Some(needle) = parse_expect_string_matching_rhs(&atom.rhs) {
+            atom.kind = "contains".to_string();
+            atom.rhs = needle;
+        }
+    }
+
     if let Some((inner, ty)) = parse_is_type_call(&atom.lhs) {
         let rhs = atom.rhs.as_str();
         if atom.kind == "eq" && rhs == "true" {
@@ -578,6 +616,20 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
             atom.kind = "neq".to_string();
             atom.lhs = format!("typeof{}", inner);
             atom.rhs = format!("\"{}\"", ty);
+        }
+    }
+
+    if let Some(inner) = parse_array_isarray_call(&atom.lhs) {
+        let rhs = atom.rhs.as_str();
+        if (atom.kind == "eq" && rhs == "true") || (atom.kind == "neq" && rhs == "false") {
+            atom.kind = "is_present".to_string();
+            atom.lhs = inner;
+            atom.rhs.clear();
+        } else if (atom.kind == "eq" && rhs == "false") || (atom.kind == "neq" && rhs == "true")
+        {
+            atom.kind = "is_absent".to_string();
+            atom.lhs = inner;
+            atom.rhs.clear();
         }
     }
 
@@ -908,6 +960,11 @@ fn normalize_predicate_expr(input: &str) -> String {
     let re_bracket_field_single =
         Regex::new(r#"([a-z0-9\.\[\]]+)\['([a-z0-9_]+)'\]"#).expect("regex");
     s = re_bracket_field_single.replace_all(&s, "$1.$2").to_string();
+    let re_first_content_type =
+        Regex::new(r"^([a-z0-9\.\[\]]+)\.content\[0\]\.type$").expect("regex");
+    s = re_first_content_type
+        .replace_all(&s, "$1.content.asarray()")
+        .to_string();
     s = s.replace(".()", "");
     let re_ts_map_projection =
         Regex::new(r"([a-z0-9\.\[\]]+)\.map\(\([a-z0-9_]+\)=>[a-z0-9_]+\.([a-z0-9_]+)\)")
@@ -916,7 +973,7 @@ fn normalize_predicate_expr(input: &str) -> String {
         .replace_all(&s, "$1.mapfield($2)")
         .to_string();
     let re_rust_map_projection = Regex::new(
-        r"([a-z0-9\.\[\]]+)\.iter\(\)\.map\(\|[a-z0-9_]+\|[a-z0-9_]+\.([a-z0-9_]+)\)\.collect<vec<string>>\(\)",
+        r"([a-z0-9\.\[\]]+)\.iter\(\)\.map\(\|[a-z0-9_]+\|[a-z0-9_]+\.([a-z0-9_]+)\)\.collect<vec<[a-z0-9_]+>>\(\)",
     )
     .expect("regex");
     s = re_rust_map_projection
@@ -931,6 +988,11 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace(".tolowercase()", ".tolowercase()");
     s = s.replace("result.detailsas", "result.details");
     s = s.replace("detailsas", "details");
+    s = s.replace("result.details.error", "error");
+    s = s.replace("result.error", "error");
+    s = s.replace("(first.details).error", "error");
+    s = s.replace("first.details.error", "error");
+    s = s.replace("scoped.details.error", "error");
     s = s.replace("result.messages[", "messages[");
     s = s.replace("result.messages.len()", "messages.len()");
     if s == "result.messages" {
@@ -961,6 +1023,8 @@ fn normalize_predicate_expr(input: &str) -> String {
         "estimatedtokens" => "result.estimatedtokens".to_string(),
         "messages" => "messages".to_string(),
         "content" => "messages[0].content".to_string(),
+        "err" => "error".to_string(),
+        "last" => "lastagentmessage".to_string(),
         "status" => "result.status".to_string(),
         "reason" => "result.reason".to_string(),
         "firstsource" => "firstsourcetext".to_string(),
@@ -992,6 +1056,10 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("createdsummary.", "created.");
     s = s.replace("delegatedcontext.", "delegated.");
     s = s.replace("delegatedkey", "delegatedsessionkey");
+    if s.starts_with("summary.") {
+        s = format!("result.{}", s);
+    }
+    s = s.replace("assembledmessage.", "assembled.messages[1].");
     s = s.replace("roundone.", "round1.");
     s = s.replace("allsummaries.len()", "sumstore.summaries.len()");
     s = s.replace("leaf.len()", "leafsummaries.len()");
@@ -1069,6 +1137,8 @@ fn map_enum_pattern_to_literal(pattern: &str) -> Option<&'static str> {
         "messageparttypetool" => Some("tool"),
         "messageparttypetext" => Some("text"),
         "messageparttypetoolresult" => Some("toolresult"),
+        "summarykindleaf" => Some("leaf"),
+        "summarykindcondensed" => Some("condensed"),
         _ => None,
     }
 }
@@ -1123,6 +1193,37 @@ fn parse_is_type_call(lhs: &str) -> Option<(String, &'static str)> {
     ] {
         if let Some(inner) = lhs.strip_suffix(suffix) {
             return Some((inner.to_string(), ty));
+        }
+    }
+    None
+}
+
+fn parse_array_isarray_call(lhs: &str) -> Option<String> {
+    let re = Regex::new(r"^array\.isarray\((.+)\)$").expect("regex");
+    let caps = re.captures(lhs)?;
+    Some(caps.get(1)?.as_str().trim().to_string())
+}
+
+fn parse_expect_string_containing_rhs(rhs: &str) -> Option<String> {
+    let re = Regex::new(r#"^expect\.stringcontaining\((.+)\)$"#).expect("regex");
+    let caps = re.captures(rhs)?;
+    let raw = caps.get(1)?.as_str().trim();
+    Some(normalize_predicate_expr(raw))
+}
+
+fn parse_expect_string_matching_rhs(rhs: &str) -> Option<String> {
+    let re = Regex::new(r#"^expect\.stringmatching\((.+)\)$"#).expect("regex");
+    let caps = re.captures(rhs)?;
+    let raw = caps.get(1)?.as_str().trim();
+    if (raw.starts_with('"') && raw.ends_with('"')) || (raw.starts_with('\'') && raw.ends_with('\'')) {
+        return Some(normalize_predicate_expr(raw));
+    }
+    if raw.starts_with('/') && raw.len() > 2 {
+        let tail = raw[1..].rfind('/')?;
+        let body = &raw[1..1 + tail];
+        let token_re = Regex::new(r"[a-z0-9_]+").expect("regex");
+        if let Some(m) = token_re.find(body) {
+            return Some(format!("\"{}\"", m.as_str()));
         }
     }
     None
@@ -1504,6 +1605,21 @@ mod tests {
     }
 
     #[test]
+    fn stricter_presence_from_refined_field_predicate_is_detected() {
+        let ground = PredicateAtom {
+            kind: "is_present".to_string(),
+            lhs: "result.summary".to_string(),
+            rhs: String::new(),
+        };
+        let derived = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "result.summary.kind".to_string(),
+            rhs: "\"leaf\"".to_string(),
+        };
+        assert!(is_stricter_predicate(&ground, &derived));
+    }
+
+    #[test]
     fn normalize_expr_maps_gateway_count_aliases() {
         assert_eq!(
             normalize_predicate_expr("callGatewayCount"),
@@ -1539,6 +1655,12 @@ mod tests {
                 "stored.iter().map(|message|message.content).collect<vec<string>>()"
             ),
             "stored.mapfield(content)"
+        );
+        assert_eq!(
+            normalize_predicate_expr(
+                "msgs.iter().map(|row|row.messageId).collect<Vec<i64>>()"
+            ),
+            "msgs.mapfield(messageid)"
         );
     }
 
@@ -1665,7 +1787,13 @@ mod tests {
             normalize_predicate_expr("leaf.len()"),
             "leafsummaries.len()"
         );
+        assert_eq!(
+            normalize_predicate_expr("summary.content"),
+            "result.summary.content"
+        );
         assert_eq!(normalize_predicate_expr("content"), "messages[0].content");
+        assert_eq!(normalize_predicate_expr("err"), "error");
+        assert_eq!(normalize_predicate_expr("last"), "lastagentmessage");
         assert_eq!(normalize_predicate_expr("firstSource"), "firstsourcetext");
         assert_eq!(
             normalize_predicate_expr("h.convStore.getMessageCount(conversation.conversationId)"),
@@ -1811,5 +1939,52 @@ mod tests {
             rhs: "\"suma\"".to_string(),
         };
         assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground, &derived));
+    }
+
+    #[test]
+    fn canonicalize_array_isarray_bool_to_presence() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "Array.isArray(assembledMessage.content)".to_string(),
+            rhs: "true".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "is_present");
+        assert_eq!(canonical.lhs, "assembled.messages[1].content");
+        assert!(canonical.rhs.is_empty());
+    }
+
+    #[test]
+    fn normalize_expr_maps_assembled_message_alias_to_indexed_message() {
+        assert_eq!(
+            normalize_predicate_expr("assembledMessage.content[0].type"),
+            "assembled.messages[1].content.asarray()"
+        );
+    }
+
+    #[test]
+    fn canonicalize_expect_string_containing_to_contains() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "result.details.error".to_string(),
+            rhs: "expect.stringContaining(\"timedout\")".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "contains");
+        assert_eq!(canonical.lhs, "error");
+        assert_eq!(canonical.rhs, "\"timedout\"");
+    }
+
+    #[test]
+    fn canonicalize_expect_string_matching_regex_to_contains_token() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "result.details.error".to_string(),
+            rhs: "expect.stringMatching(/authorizationfailed.expired/i)".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "contains");
+        assert_eq!(canonical.lhs, "error");
+        assert_eq!(canonical.rhs, "\"authorizationfailed\"");
     }
 }
