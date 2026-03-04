@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -202,6 +203,7 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
 
 fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> Vec<Predicate> {
     let mut out = Vec::new();
+    let object_bindings = collect_const_object_bindings(body);
     let mut cursor = 0usize;
     while let Some(found) = body[cursor..].find("expect(") {
         let start = cursor + found;
@@ -281,7 +283,9 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 let arg = first_argument(args);
                 let mut lhs_final = lhs.clone();
                 if (matcher == "toBe" || matcher == "toEqual") && !is_not {
-                    if let Some(object_src) = extract_object_like_arg(arg) {
+                    if let Some(object_src) = extract_object_like_arg(arg)
+                        .or_else(|| resolve_bound_object_literal(arg, &object_bindings))
+                    {
                         let mut lowered_fields = 0usize;
                         for (key, value) in parse_object_fields(&object_src) {
                             lowered_fields += 1;
@@ -493,7 +497,9 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                     continue;
                 };
                 let arg = first_argument(&body[chain + 1..arg_close]);
-                if let Some(object_src) = extract_object_like_arg(arg) {
+                if let Some(object_src) = extract_object_like_arg(arg)
+                    .or_else(|| resolve_bound_object_literal(arg, &object_bindings))
+                {
                     for (key, value) in parse_object_fields(&object_src) {
                         emitted.push(PredicateAtom {
                             kind: "eq".to_string(),
@@ -908,6 +914,45 @@ fn split_top_level_args(args: &str) -> Vec<String> {
     out
 }
 
+fn collect_const_object_bindings(body: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let re = Regex::new(r#"(?m)\b(?:const|let)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{"#)
+        .expect("regex");
+    let mut cursor = 0usize;
+
+    while cursor < body.len() {
+        let Some(caps) = re.captures(&body[cursor..]) else {
+            break;
+        };
+        let Some(all) = caps.get(0) else {
+            break;
+        };
+        let Some(name) = caps.get(1) else {
+            break;
+        };
+        let start = cursor + all.start();
+        let open_rel = all.as_str().rfind('{').unwrap_or(0);
+        let open = start + open_rel;
+        let Some(close) = find_matching_brace(body, open) else {
+            cursor = start + all.as_str().len();
+            continue;
+        };
+        out.insert(name.as_str().to_string(), body[open..=close].to_string());
+        cursor = close + 1;
+    }
+
+    out
+}
+
+fn resolve_bound_object_literal(arg: &str, bindings: &HashMap<String, String>) -> Option<String> {
+    let trimmed = arg.trim();
+    let re_ident = Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("regex");
+    if !re_ident.is_match(trimmed) {
+        return None;
+    }
+    bindings.get(trimmed).cloned()
+}
+
 fn extract_object_like_arg(arg: &str) -> Option<String> {
     let trimmed = arg.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
@@ -989,6 +1034,11 @@ fn split_field(entry: &str) -> Option<(String, String)> {
             }
             _ => {}
         }
+    }
+    let ident_re = Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("regex");
+    let trimmed = entry.trim();
+    if ident_re.is_match(trimmed) {
+        return Some((trimmed.to_string(), trimmed.to_string()));
     }
     None
 }

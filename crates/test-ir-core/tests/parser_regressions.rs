@@ -129,6 +129,34 @@ it("object containing lower", () => {
 }
 
 #[test]
+fn ts_to_equal_named_object_literal_binding_is_lowered_to_fields() {
+    let suite = compile_ts(
+        r#"import { expect, it } from "vitest";
+it("named object lower", () => {
+  const expectedResult = {
+    totalTokens: 100,
+    status: "ok",
+  };
+  const result = {
+    totalTokens: 100,
+    status: "ok",
+  };
+  expect(result).toEqual(expectedResult);
+});
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms
+        .iter()
+        .any(|a| a.kind == "eq" && a.lhs == "result.totaltokens" && a.rhs == "100"));
+    assert!(atoms
+        .iter()
+        .any(|a| a.kind == "eq" && a.lhs == "result.status" && a.rhs == "\"ok\""));
+}
+
+#[test]
 fn ts_setup_actions_parse_postfix_increments() {
     let suite = compile_ts(
         r#"import { it } from "vitest";
