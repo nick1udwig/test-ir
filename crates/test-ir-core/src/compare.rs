@@ -358,8 +358,17 @@ fn compare_predicates(
     let mut derived_used = vec![false; derived_canonical.len()];
     let mut derived_accounted_strict = vec![false; derived_canonical.len()];
     for (idx, (atom, _)) in ground_canonical.iter().enumerate() {
+        if is_ignorable_presence_scaffold(atom) {
+            ground_used[idx] = true;
+            continue;
+        }
         if is_redundant_ground_presence_predicate(idx, atom, &ground_canonical) {
             ground_used[idx] = true;
+        }
+    }
+    for (idx, (atom, _)) in derived_canonical.iter().enumerate() {
+        if is_ignorable_presence_scaffold(atom) {
+            derived_used[idx] = true;
         }
     }
 
@@ -587,6 +596,10 @@ fn is_redundant_derived_presence_predicate(
             || other.lhs.starts_with(&format!("{}.", derived_atom.lhs))
             || other.lhs.starts_with(&format!("{}[", derived_atom.lhs))
     })
+}
+
+fn is_ignorable_presence_scaffold(atom: &PredicateAtom) -> bool {
+    atom.kind == "is_present" && atom.lhs == "conversation"
 }
 
 fn is_stricter_predicate(ground: &PredicateAtom, derived: &PredicateAtom) -> bool {
@@ -2574,6 +2587,7 @@ mod tests {
         expand_array_eq_predicate, expand_object_containing_predicate,
         expand_object_literal_eq_predicate,
         is_ignorable_counter_setup,
+        is_ignorable_presence_scaffold,
         is_redundant_derived_presence_predicate, is_redundant_ground_presence_predicate,
         is_stricter_predicate, normalize_predicate_expr,
         is_tautological_predicate,
@@ -2871,6 +2885,23 @@ mod tests {
             &atoms[0].0,
             &atoms
         ));
+    }
+
+    #[test]
+    fn ignorable_presence_scaffold_matches_conversation_presence() {
+        let atom = PredicateAtom {
+            kind: "is_present".to_string(),
+            lhs: "conversation".to_string(),
+            rhs: String::new(),
+        };
+        assert!(is_ignorable_presence_scaffold(&atom));
+
+        let non_scaffold = PredicateAtom {
+            kind: "is_present".to_string(),
+            lhs: "createdsummary".to_string(),
+            rhs: String::new(),
+        };
+        assert!(!is_ignorable_presence_scaffold(&non_scaffold));
     }
 
     #[test]
