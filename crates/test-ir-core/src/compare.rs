@@ -1706,6 +1706,7 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("detailsas", "details");
     s = s.replace("result.details.error", "error");
     s = s.replace("result.error", "error");
+    s = s.replace("grant.expiresat", "expiresatms");
     s = s.replace("(first.details).error", "error");
     s = s.replace("first.details.error", "error");
     s = s.replace("scoped.details.error", "error");
@@ -3543,6 +3544,7 @@ mod tests {
             normalize_predicate_expr("describeResult.summary.content"),
             "result.summary.content"
         );
+        assert_eq!(normalize_predicate_expr("grant.expires_at"), "expiresatms");
         assert_eq!(normalize_predicate_expr("file_id"), "fileidmatch");
         assert_eq!(normalize_predicate_expr("content"), "messages[0].content");
         assert_eq!(normalize_predicate_expr("err"), "error");
