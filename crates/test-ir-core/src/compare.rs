@@ -533,6 +533,33 @@ fn compare_predicates(
             continue;
         }
 
+        if let Some((d_idx, (d_atom, d_pred))) = derived_canonical
+            .iter()
+            .enumerate()
+            .find(|(idx, (d_atom, _))| {
+                !derived_used[*idx]
+                    && predicates_conflicting_presence_semantics(g_atom, d_atom)
+            })
+        {
+            ground_used[g_idx] = true;
+            derived_used[d_idx] = true;
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: "TI1005".to_string(),
+                message: format!("predicate kind mismatch for {}", ground.key),
+                ground_span: Some(g_pred.span.clone()),
+                derived_span: Some(d_pred.span.clone()),
+                notes: vec![
+                    format!("ground predicate: {:?}", g_atom),
+                    format!("derived predicate: {:?}", d_atom),
+                ],
+                help: Some(
+                    "align derived predicate kind with ground_truth expectation".to_string(),
+                ),
+            });
+            continue;
+        }
+
         diagnostics.push(Diagnostic {
             severity: Severity::Error,
             code: "TI1001".to_string(),
@@ -648,6 +675,28 @@ fn predicates_same_shape_value_diff(ground: &PredicateAtom, derived: &PredicateA
     };
     let lhs_probe_derived = PredicateAtom {
         kind: derived.kind.clone(),
+        lhs: derived.lhs.clone(),
+        rhs: String::new(),
+    };
+    predicate_atoms_equivalent_with_call_arg_flex(&lhs_probe_ground, &lhs_probe_derived)
+}
+
+fn predicates_conflicting_presence_semantics(ground: &PredicateAtom, derived: &PredicateAtom) -> bool {
+    if !lhs_equivalent_for_predicate_pair(ground, derived) {
+        return false;
+    }
+    (ground.kind == "is_absent" && derived.kind != "is_absent")
+        || (ground.kind == "is_present" && derived.kind == "is_absent")
+}
+
+fn lhs_equivalent_for_predicate_pair(ground: &PredicateAtom, derived: &PredicateAtom) -> bool {
+    let lhs_probe_ground = PredicateAtom {
+        kind: "eq".to_string(),
+        lhs: ground.lhs.clone(),
+        rhs: String::new(),
+    };
+    let lhs_probe_derived = PredicateAtom {
+        kind: "eq".to_string(),
         lhs: derived.lhs.clone(),
         rhs: String::new(),
     };
@@ -2687,6 +2736,8 @@ mod tests {
         expand_object_literal_eq_predicate,
         is_ignorable_counter_setup,
         is_ignorable_presence_scaffold,
+        predicates_conflicting_presence_semantics,
+        lhs_equivalent_for_predicate_pair,
         predicates_same_shape_value_diff,
         is_redundant_contains_with_regex,
         is_redundant_derived_object_field_predicate,
@@ -3113,6 +3164,36 @@ mod tests {
             rhs: "1".to_string(),
         };
         assert!(!predicates_same_shape_value_diff(&ground, &derived));
+    }
+
+    #[test]
+    fn predicates_conflicting_presence_semantics_detects_absent_vs_value() {
+        let ground = PredicateAtom {
+            kind: "is_absent".to_string(),
+            lhs: "options.reasoning".to_string(),
+            rhs: String::new(),
+        };
+        let derived = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "options.reasoning".to_string(),
+            rhs: "\"low\"".to_string(),
+        };
+        assert!(predicates_conflicting_presence_semantics(&ground, &derived));
+    }
+
+    #[test]
+    fn lhs_equivalent_for_predicate_pair_matches_args_flex_paths() {
+        let ground = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "expandcalls[0].args[0].summaryid".to_string(),
+            rhs: "\"suma\"".to_string(),
+        };
+        let derived = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "expandcalls[0].summaryid".to_string(),
+            rhs: "\"suma\"".to_string(),
+        };
+        assert!(lhs_equivalent_for_predicate_pair(&ground, &derived));
     }
 
     #[test]
