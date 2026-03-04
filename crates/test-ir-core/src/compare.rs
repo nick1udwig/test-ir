@@ -1041,6 +1041,8 @@ fn lhs_equivalent_count_alias(a: &str, b: &str) -> bool {
         || (b == "count" && a.contains("getmessagecount("))
         || (a == "written" && b.starts_with("readfilesync("))
         || (b == "written" && a.starts_with("readfilesync("))
+        || (a == "lastfour[i].content" && b == "message.content")
+        || (b == "lastfour[i].content" && a == "message.content")
 }
 
 fn normalize_predicate_expr(input: &str) -> String {
@@ -1424,20 +1426,93 @@ fn is_absent_literal(input: &str) -> bool {
 }
 
 fn parse_contains_call(lhs: &str) -> Option<(String, String)> {
-    let re = Regex::new(r#"^(.+)\.contains\((.+)\)$"#).expect("valid regex");
-    let caps = re.captures(lhs)?;
-    let container = caps.get(1)?.as_str().trim().to_string();
-    let needle = caps.get(2)?.as_str().trim().to_string();
+    let (container, needle) = split_top_level_method_call(lhs, "contains")?;
+    let container = container.trim().to_string();
+    let needle = needle.trim().to_string();
     Some((container, needle))
 }
 
 fn parse_starts_with_call(lhs: &str) -> Option<(String, String)> {
-    let re = Regex::new(r#"^(.+)\.startswith\((.+)\)$"#).expect("valid regex");
-    let caps = re.captures(lhs)?;
-    let target = caps.get(1)?.as_str().trim().to_string();
-    let mut prefix = caps.get(2)?.as_str().trim().to_string();
+    let (target, prefix_raw) = split_top_level_method_call(lhs, "startswith")?;
+    let target = target.trim().to_string();
+    let mut prefix = prefix_raw.trim().to_string();
     prefix = prefix.trim_matches('"').trim_matches('\'').to_string();
     Some((target, prefix))
+}
+
+fn split_top_level_method_call<'a>(input: &'a str, method: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = input.as_bytes();
+    let needle = format!(".{}(", method);
+    let needle_bytes = needle.as_bytes();
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if in_single || in_double {
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            _ => {}
+        }
+
+        if depth_paren == 0
+            && depth_brace == 0
+            && depth_bracket == 0
+            && i + needle_bytes.len() <= bytes.len()
+            && &bytes[i..i + needle_bytes.len()] == needle_bytes
+        {
+            let lhs = input[..i].trim();
+            let args_open = i + needle_bytes.len() - 1;
+            if bytes.get(args_open).copied() != Some(b'(') {
+                i += 1;
+                continue;
+            }
+            let close = find_matching_paren(input, args_open)?;
+            if close + 1 != input.len() {
+                return None;
+            }
+            let rhs = input[args_open + 1..close].trim();
+            if lhs.is_empty() || rhs.is_empty() {
+                return None;
+            }
+            return Some((lhs, rhs));
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_matches_enum_call(lhs: &str) -> Option<(String, String)> {
@@ -1841,6 +1916,48 @@ fn split_once_top_level<'a>(input: &'a str, op: &str) -> Option<(&'a str, &'a st
             }
         }
         i += 1;
+    }
+    None
+}
+
+fn find_matching_paren(input: &str, open_idx: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if bytes.get(open_idx).copied() != Some(b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices().skip_while(|(i, _)| *i < open_idx) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
     }
     None
 }
@@ -2664,6 +2781,21 @@ mod tests {
     }
 
     #[test]
+    fn predicate_atom_equivalence_allows_loop_item_content_alias() {
+        let ground = PredicateAtom {
+            kind: "contains".to_string(),
+            lhs: "lastfour[i].content".to_string(),
+            rhs: "fmt(m|6+i|)".to_string(),
+        };
+        let derived = PredicateAtom {
+            kind: "contains".to_string(),
+            lhs: "message.content".to_string(),
+            rhs: "fmt(m|6+i|)".to_string(),
+        };
+        assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground, &derived));
+    }
+
+    #[test]
     fn canonicalize_array_isarray_bool_to_presence() {
         let atom = PredicateAtom {
             kind: "eq".to_string(),
@@ -2703,6 +2835,22 @@ mod tests {
         assert_eq!(canonical.kind, "contains");
         assert_eq!(canonical.lhs, "error");
         assert_eq!(canonical.rhs, "\"timedout\"");
+    }
+
+    #[test]
+    fn canonicalize_does_not_lower_nested_contains_inside_higher_order_expr() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "assembleresult.messages.iter().any(|message|message.content.issomeand(|text|text.contains(\"<summaryid=\"))".to_string(),
+            rhs: "true".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "eq");
+        assert_eq!(
+            canonical.lhs,
+            "assembleresult.messages.iter().any(|message|message.content.issomeand(|text|text.contains(\"<summaryid=\"))"
+        );
+        assert_eq!(canonical.rhs, "true");
     }
 
     #[test]

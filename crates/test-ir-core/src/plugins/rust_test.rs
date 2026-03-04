@@ -178,38 +178,9 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
     out.extend(parse_assert_eq_predicates(file, src, body, body_offset));
     out.extend(parse_assert_ne_predicates(file, src, body, body_offset));
     out.extend(parse_assert_predicates(file, src, body, body_offset));
-    infer_presence_from_field_assertions(&mut out);
 
     out.sort_by_key(|p| (p.span.line, p.span.col));
     out
-}
-
-fn infer_presence_from_field_assertions(predicates: &mut Vec<Predicate>) {
-    if predicates
-        .iter()
-        .any(|p| p.atom.kind == "is_present" && p.atom.lhs == "conversation")
-    {
-        return;
-    }
-
-    let source_span = predicates
-        .iter()
-        .find(|p| {
-            let lhs = p.atom.lhs.as_str();
-            lhs.contains("conversation.") || lhs.contains("conversation[")
-        })
-        .map(|p| p.span.clone());
-
-    if let Some(span) = source_span {
-        predicates.push(Predicate {
-            atom: PredicateAtom {
-                kind: "is_present".to_string(),
-                lhs: "conversation".to_string(),
-                rhs: String::new(),
-            },
-            span,
-        });
-    }
 }
 
 fn parse_let_presence_predicates(
@@ -625,14 +596,12 @@ fn parse_assert_condition(
         });
     }
 
-    let contains_re =
-        Regex::new(r#"^\s*(.+?)\.contains\s*\(\s*(.+?)\s*\)\s*$"#).expect("valid regex");
-    if let Some(c) = contains_re.captures(cond) {
+    if let Some((lhs, rhs)) = split_top_level_method_call(cond, "contains") {
         return Some(Predicate {
             atom: PredicateAtom {
                 kind: "contains".to_string(),
-                lhs: normalize_expr(&c[1]),
-                rhs: normalize_expr(&c[2]),
+                lhs: normalize_expr(lhs),
+                rhs: normalize_expr(rhs),
             },
             span: span_from_offset(file, src, absolute_offset),
         });
@@ -787,6 +756,81 @@ fn split_top_level_operator<'a>(input: &'a str, op: &str) -> Option<(&'a str, &'
             let lhs = input[..i].trim();
             let rhs = input[i + op_bytes.len()..].trim();
             return Some((lhs, rhs));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_method_call<'a>(input: &'a str, method: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = input.as_bytes();
+    let needle = format!(".{}(", method);
+    let needle_bytes = needle.as_bytes();
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if in_single || in_double {
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            _ => {}
+        }
+
+        if depth_paren == 0
+            && depth_brace == 0
+            && depth_bracket == 0
+            && i + needle_bytes.len() <= bytes.len()
+            && &bytes[i..i + needle_bytes.len()] == needle_bytes
+        {
+            let lhs = input[..i].trim();
+            let args_open = i + needle_bytes.len() - 1;
+            if bytes.get(args_open).copied() != Some(b'(') {
+                i += 1;
+                continue;
+            }
+            let close = find_matching_paren(input, args_open)?;
+            if close + 1 != input.len() {
+                return None;
+            }
+            let rhs = input[args_open + 1..close].trim();
+            if !lhs.is_empty() && !rhs.is_empty() {
+                return Some((lhs, rhs));
+            }
+            return None;
         }
         i += 1;
     }

@@ -208,7 +208,7 @@ fn no_generic_presence_binding() {
 }
 
 #[test]
-fn rust_field_assertion_infers_conversation_presence() {
+fn rust_expect_binding_for_conversation_emits_presence() {
     let suite = compile_rust(
         r#"#[test]
 fn infers_presence() {
@@ -254,6 +254,47 @@ fn setup_counters() {
     assert!(setups
         .iter()
         .any(|a| a.kind == "inc" && a.target == "normal_calls_ref" && a.value == "1"));
+}
+
+#[test]
+fn rust_nested_contains_inside_any_does_not_misparse_as_top_level_contains() {
+    let suite = compile_rust(
+        r#"#[test]
+fn nested_contains() {
+    assert!(messages.iter().any(|message| message.content.is_some_and(|text| text.contains("<summaryid="))));
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(!atoms.iter().any(|a| a.kind == "contains"));
+    assert!(atoms
+        .iter()
+        .any(|a| a.kind == "eq" && a.rhs == "true"));
+}
+
+#[test]
+fn rust_nested_contains_inside_any_with_as_str_does_not_misparse() {
+    let suite = compile_rust(
+        r#"#[test]
+fn nested_contains_with_as_str() {
+    assert!(
+        assemble_result
+            .messages
+            .iter()
+            .any(|message| message.content.as_str().is_some_and(|text| text.contains("<summary id=")))
+    );
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(!atoms.iter().any(|a| a.kind == "contains"));
+    assert!(atoms
+        .iter()
+        .any(|a| a.kind == "eq" && a.rhs == "true"));
 }
 
 #[test]
