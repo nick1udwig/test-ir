@@ -986,6 +986,20 @@ fn parse_assert_condition(
         });
     }
 
+    if let Some((matcher, target)) = split_top_level_method_call(cond, "is_match")
+        && let Some(regex_literal) = regex_literal_from_constructor_expr(matcher, scalar_bindings)
+    {
+        let target = resolve_bound_scalar_literal(target, scalar_bindings);
+        return Some(Predicate {
+            atom: PredicateAtom {
+                kind: "matches_regex".to_string(),
+                lhs: normalize_expr(&target),
+                rhs: normalize_expr(&regex_literal),
+            },
+            span: span_from_offset(file, src, absolute_offset),
+        });
+    }
+
     if let Some((lhs, rhs)) = split_top_level_method_call(cond, "contains") {
         let rhs = resolve_bound_scalar_literal(rhs, scalar_bindings);
         return Some(Predicate {
@@ -1007,6 +1021,60 @@ fn parse_assert_condition(
         },
         span: span_from_offset(file, src, absolute_offset),
     })
+}
+
+fn regex_literal_from_constructor_expr(
+    expr: &str,
+    scalar_bindings: &HashMap<String, String>,
+) -> Option<String> {
+    let open = find_regex_new_open_paren(expr)?;
+    let close = find_matching_paren(expr, open)?;
+    let pattern_expr = expr[open + 1..close].trim();
+    let pattern_expr = resolve_bound_scalar_literal(pattern_expr, scalar_bindings);
+    let mut pattern = parse_string_literal_value(&pattern_expr)?;
+    let mut flags = String::new();
+    if let Some(stripped) = pattern.strip_prefix("(?i)") {
+        pattern = stripped.to_string();
+        flags.push('i');
+    }
+    pattern = pattern.replace('/', "\\/");
+    if flags.is_empty() {
+        Some(format!("/{pattern}/"))
+    } else {
+        Some(format!("/{pattern}/{flags}"))
+    }
+}
+
+fn find_regex_new_open_paren(expr: &str) -> Option<usize> {
+    for needle in ["Regex::new(", "regex::Regex::new(", "regex::new("] {
+        if let Some(idx) = expr.find(needle) {
+            return Some(idx + needle.len() - 1);
+        }
+    }
+    None
+}
+
+fn parse_string_literal_value(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if let Some(inner) = trimmed.strip_prefix("r#\"").and_then(|s| s.strip_suffix("\"#")) {
+        return Some(inner.to_string());
+    }
+    if let Some(inner) = trimmed.strip_prefix("r\"").and_then(|s| s.strip_suffix('"')) {
+        return Some(inner.to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0] as char;
+        let last = bytes[bytes.len() - 1] as char;
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            let mut inner = trimmed[1..trimmed.len() - 1].to_string();
+            inner = inner.replace("\\\\", "\\");
+            inner = inner.replace("\\\"", "\"");
+            inner = inner.replace("\\'", "'");
+            return Some(inner);
+        }
+    }
+    None
 }
 
 fn normalize_expr(input: &str) -> String {

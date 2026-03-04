@@ -343,16 +343,20 @@ fn compare_predicates(
     policy: ComparePolicy,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let ground_canonical: Vec<(PredicateAtom, &crate::ir::Predicate)> = ground
-        .predicates
-        .iter()
-        .map(|p| (canonicalize_predicate_atom(p.atom.clone()), p))
-        .collect();
-    let derived_canonical: Vec<(PredicateAtom, &crate::ir::Predicate)> = derived
-        .predicates
-        .iter()
-        .map(|p| (canonicalize_predicate_atom(p.atom.clone()), p))
-        .collect();
+    let ground_canonical = dedupe_canonical_predicates(
+        ground
+            .predicates
+            .iter()
+            .map(|p| (canonicalize_predicate_atom(p.atom.clone()), p))
+            .collect(),
+    );
+    let derived_canonical = dedupe_canonical_predicates(
+        derived
+            .predicates
+            .iter()
+            .map(|p| (canonicalize_predicate_atom(p.atom.clone()), p))
+            .collect(),
+    );
 
     let mut ground_used = vec![false; ground_canonical.len()];
     let mut derived_used = vec![false; derived_canonical.len()];
@@ -602,6 +606,19 @@ fn compare_predicates(
     }
 }
 
+fn dedupe_canonical_predicates<'a>(
+    predicates: Vec<(PredicateAtom, &'a crate::ir::Predicate)>,
+) -> Vec<(PredicateAtom, &'a crate::ir::Predicate)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(predicates.len());
+    for (atom, predicate) in predicates {
+        if seen.insert(atom.clone()) {
+            out.push((atom, predicate));
+        }
+    }
+    out
+}
+
 fn is_tautological_predicate(atom: &PredicateAtom) -> bool {
     atom.kind == "eq" && atom.lhs == atom.rhs
 }
@@ -801,10 +818,21 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
     if let Some(normalized_literal) = normalize_quoted_string_literal(&atom.rhs) {
         atom.rhs = normalized_literal;
     }
+    if let Some(unwrapped_matcher) = unwrap_quoted_matcher_literal(&atom.rhs) {
+        atom.rhs = unwrapped_matcher;
+    }
     if (atom.kind == "contains" || atom.kind == "not_contains")
         && let Some(word) = parse_simple_regex_word_literal(&atom.rhs)
     {
         atom.rhs = format!("\"{word}\"");
+    }
+    if (atom.kind == "contains" || atom.kind == "not_contains") && is_regex_literal(&atom.rhs) {
+        atom.kind = if atom.kind == "contains" {
+            "matches_regex".to_string()
+        } else {
+            "not_matches".to_string()
+        };
+        atom.rhs = normalize_regex_literal(&atom.rhs);
     }
     if atom.kind == "matches_regex" || atom.kind == "not_matches" {
         atom.rhs = normalize_regex_literal(&atom.rhs);
@@ -1778,6 +1806,7 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = re_first_source
         .replace_all(&s, "firstsourcetext")
         .to_string();
+    s = s.replace("firstsourcenormalized", "firstsourcetext");
     let re_parent_depths = Regex::new(r"\bparentdepths\b").expect("regex");
     s = re_parent_depths
         .replace_all(&s, "distinctparentdepths")
@@ -2146,6 +2175,21 @@ fn normalize_quoted_string_literal(input: &str) -> Option<String> {
     Some(format!("\"{}\"", escaped))
 }
 
+fn unwrap_quoted_matcher_literal(input: &str) -> Option<String> {
+    let inner: String = serde_json::from_str(input).ok()?;
+    let normalized = normalize_predicate_expr(inner.trim());
+    if normalized.starts_with("expect.objectcontaining(")
+        || normalized.starts_with("expect.any(")
+        || normalized.starts_with("expectany(")
+        || normalized.starts_with("expect.stringcontaining(")
+        || normalized.starts_with("expect.stringmatching(")
+    {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
 fn normalize_regex_literal(input: &str) -> String {
     let trimmed = input.trim();
     if !(trimmed.starts_with('/') && trimmed.len() >= 2) {
@@ -2164,7 +2208,8 @@ fn normalize_regex_literal(input: &str) -> String {
         .replace("\\(", "(")
         .replace("\\)", ")")
         .replace("\\{", "{")
-        .replace("\\}", "}");
+        .replace("\\}", "}")
+        .replace(".*", ".");
     format!("/{body}/{flags}")
 }
 
@@ -2186,6 +2231,14 @@ fn parse_simple_regex_word_literal(input: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn is_regex_literal(input: &str) -> bool {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') || trimmed.len() < 3 {
+        return false;
+    }
+    trimmed[1..].rfind('/').is_some()
 }
 
 fn collapse_rust_and_then_chain(input: &str) -> String {
@@ -2735,6 +2788,7 @@ mod tests {
         canonicalize_predicate_atom, canonicalize_setup_action_atom,
         expand_array_eq_predicate, expand_object_containing_predicate,
         expand_object_literal_eq_predicate,
+        dedupe_canonical_predicates,
         is_ignorable_counter_setup,
         is_ignorable_presence_scaffold,
         predicates_conflicting_presence_semantics,
@@ -2830,6 +2884,17 @@ mod tests {
         };
         let canonical = canonicalize_predicate_atom(atom);
         assert_eq!(canonical.rhs, "/...$/");
+    }
+
+    #[test]
+    fn canonicalize_matches_regex_rhs_collapses_dot_star_to_dot() {
+        let atom = PredicateAtom {
+            kind: "matches_regex".to_string(),
+            lhs: "error".to_string(),
+            rhs: "/authorizationfailed.*expired/i".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.rhs, "/authorizationfailed.expired/i");
     }
 
     #[test]
@@ -3416,6 +3481,10 @@ mod tests {
             normalize_predicate_expr("summarizeCalls[0]?.options?.depth"),
             "first.depth"
         );
+        assert_eq!(
+            normalize_predicate_expr("first_source_normalized"),
+            "firstsourcetext"
+        );
     }
 
     #[test]
@@ -3687,6 +3756,31 @@ mod tests {
         };
         let canonical = canonicalize_predicate_atom(atom);
         assert_eq!(canonical.rhs, "\"{\\\"count\\\":2,\\\"status\\\":\\\"ok\\\"}\"");
+    }
+
+    #[test]
+    fn canonicalize_unwraps_quoted_object_containing_matcher_strings() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "compactspycalls[0].args[0]".to_string(),
+            rhs: "\"expect.objectContaining({sessionId,tokenBudget:4096,compactionTarget:\\\"threshold\\\",})\"".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(
+            canonical.rhs,
+            "expect.objectcontaining({sessionid,tokenbudget:4096,compactiontarget:\"threshold\",})"
+        );
+    }
+
+    #[test]
+    fn canonicalize_does_not_unwrap_regular_quoted_strings() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "message.content".to_string(),
+            rhs: "\"expect.objectContaining is not used here\"".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.rhs, "\"expect.objectcontaining is not used here\"");
     }
 
     #[test]
@@ -3994,6 +4088,19 @@ mod tests {
     }
 
     #[test]
+    fn canonicalize_contains_with_complex_regex_rhs_to_matches_regex() {
+        let atom = PredicateAtom {
+            kind: "contains".to_string(),
+            lhs: "error".to_string(),
+            rhs: "/authorizationfailed.expired/i".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "matches_regex");
+        assert_eq!(canonical.lhs, "error");
+        assert_eq!(canonical.rhs, "/authorizationfailed.expired/i");
+    }
+
+    #[test]
     fn canonicalize_does_not_lower_nested_contains_inside_higher_order_expr() {
         let atom = PredicateAtom {
             kind: "eq".to_string(),
@@ -4096,5 +4203,36 @@ mod tests {
             value: "3".to_string(),
         };
         assert!(is_ignorable_counter_setup(&atom2));
+    }
+
+    #[test]
+    fn dedupe_canonical_predicates_drops_duplicate_atoms() {
+        let p1 = pred(PredicateAtom {
+            kind: "is_present".to_string(),
+            lhs: "leafpart.createdsummaryids".to_string(),
+            rhs: String::new(),
+        });
+        let p2 = pred(PredicateAtom {
+            kind: "is_present".to_string(),
+            lhs: "leafpart.createdsummaryids".to_string(),
+            rhs: String::new(),
+        });
+        let p3 = pred(PredicateAtom {
+            kind: "is_present".to_string(),
+            lhs: "condensedpart.createdsummaryids".to_string(),
+            rhs: String::new(),
+        });
+        let deduped = dedupe_canonical_predicates(vec![
+            (p1.atom.clone(), &p1),
+            (p2.atom.clone(), &p2),
+            (p3.atom.clone(), &p3),
+        ]);
+        assert_eq!(deduped.len(), 2);
+        assert!(deduped
+            .iter()
+            .any(|(a, _)| a.lhs == "leafpart.createdsummaryids"));
+        assert!(deduped
+            .iter()
+            .any(|(a, _)| a.lhs == "condensedpart.createdsummaryids"));
     }
 }

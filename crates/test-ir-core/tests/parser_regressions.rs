@@ -511,3 +511,25 @@ fn describe_file_match() {
         .iter()
         .any(|a| a.kind == "eq" && a.lhs == "result.type" && a.rhs == "\"file\""));
 }
+
+#[test]
+fn rust_regex_is_match_assert_emits_matches_regex_predicate() {
+    let suite = compile_rust(
+        r#"#[test]
+fn regex_match() {
+    let error = "Expansion authorization failed: Grant has expired"
+        .to_lowercase()
+        .replace(' ', "");
+    assert!(Regex::new("(?i)authorizationfailed.expired").unwrap().is_match(&error));
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms.iter().any(|a| {
+        a.kind == "matches_regex"
+            && a.lhs == "error"
+            && a.rhs == "/authorizationfailed.expired/i"
+    }));
+}
