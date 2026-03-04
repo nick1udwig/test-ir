@@ -19,11 +19,7 @@ cargo test
 ## Compare Command
 
 ```bash
-cargo run -p test-ir-cli -- compare \
-  --ground-root fixtures/cases/add_pass_ts_ground/ground_truth \
-  --ground-lang ts-vitest \
-  --derived-root fixtures/cases/add_pass_ts_ground/derived \
-  --derived-lang rust-test
+cargo run -p test-ir-cli -- compare --ground-root fixtures/cases/add_pass_ts_ground/ground_truth --ground-lang ts-vitest --derived-root fixtures/cases/add_pass_ts_ground/derived --derived-lang rust-test
 ```
 
 ## Harness Command
