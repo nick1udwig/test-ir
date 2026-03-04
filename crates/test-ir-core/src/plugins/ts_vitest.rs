@@ -204,6 +204,7 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
 fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> Vec<Predicate> {
     let mut out = Vec::new();
     let object_bindings = collect_const_object_bindings(body);
+    let call_object_bindings = collect_const_call_object_bindings(body);
     let mut cursor = 0usize;
     while let Some(found) = body[cursor..].find("expect(") {
         let start = cursor + found;
@@ -284,7 +285,9 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 let mut lhs_final = lhs.clone();
                 if (matcher == "toBe" || matcher == "toEqual") && !is_not {
                     if let Some(object_src) = extract_object_like_arg(arg)
-                        .or_else(|| resolve_bound_object_literal(arg, &object_bindings))
+                        .or_else(|| {
+                            resolve_bound_object_literal(arg, &object_bindings, &call_object_bindings)
+                        })
                     {
                         let mut lowered_fields = 0usize;
                         for (key, value) in parse_object_fields(&object_src) {
@@ -498,7 +501,9 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 };
                 let arg = first_argument(&body[chain + 1..arg_close]);
                 if let Some(object_src) = extract_object_like_arg(arg)
-                    .or_else(|| resolve_bound_object_literal(arg, &object_bindings))
+                    .or_else(|| {
+                        resolve_bound_object_literal(arg, &object_bindings, &call_object_bindings)
+                    })
                 {
                     for (key, value) in parse_object_fields(&object_src) {
                         emitted.push(PredicateAtom {
@@ -944,13 +949,88 @@ fn collect_const_object_bindings(body: &str) -> HashMap<String, String> {
     out
 }
 
-fn resolve_bound_object_literal(arg: &str, bindings: &HashMap<String, String>) -> Option<String> {
+fn collect_const_call_object_bindings(body: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let re = Regex::new(
+        r#"(?m)\b(?:const|let)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[A-Za-z_][A-Za-z0-9_]*\s*\("#,
+    )
+    .expect("regex");
+    let mut cursor = 0usize;
+
+    while cursor < body.len() {
+        let Some(caps) = re.captures(&body[cursor..]) else {
+            break;
+        };
+        let Some(all) = caps.get(0) else {
+            break;
+        };
+        let Some(name) = caps.get(1) else {
+            break;
+        };
+        let start = cursor + all.start();
+        let open_rel = all.as_str().rfind('(').unwrap_or(0);
+        let open = start + open_rel;
+        let Some(close) = find_matching_paren(body, open) else {
+            cursor = start + all.as_str().len();
+            continue;
+        };
+        let args = &body[open + 1..close];
+        let first = first_argument(args);
+        if let Some(object_src) = extract_object_like_arg(first) {
+            let fields = parse_object_fields(&object_src)
+                .into_iter()
+                .filter(|(_, value)| is_scalar_literal_expr(value))
+                .collect::<Vec<_>>();
+            if !fields.is_empty() {
+                let rebuilt = format!(
+                    "{{{}}}",
+                    fields
+                        .iter()
+                        .map(|(k, v)| format!("{k}:{v}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                out.insert(name.as_str().to_string(), rebuilt);
+            }
+        }
+        cursor = close + 1;
+    }
+
+    out
+}
+
+fn resolve_bound_object_literal(
+    arg: &str,
+    bindings: &HashMap<String, String>,
+    call_bindings: &HashMap<String, String>,
+) -> Option<String> {
     let trimmed = arg.trim();
     let re_ident = Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("regex");
     if !re_ident.is_match(trimmed) {
         return None;
     }
-    bindings.get(trimmed).cloned()
+    bindings
+        .get(trimmed)
+        .cloned()
+        .or_else(|| call_bindings.get(trimmed).cloned())
+}
+
+fn is_scalar_literal_expr(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() {
+        return false;
+    }
+    if v.starts_with('"') && v.ends_with('"') {
+        return true;
+    }
+    if v.starts_with('\'') && v.ends_with('\'') {
+        return true;
+    }
+    if matches!(v, "true" | "false" | "null" | "undefined") {
+        return true;
+    }
+    let num_re = Regex::new(r"^[0-9][0-9_]*(?:\.[0-9_]+)?$").expect("regex");
+    num_re.is_match(v)
 }
 
 fn extract_object_like_arg(arg: &str) -> Option<String> {

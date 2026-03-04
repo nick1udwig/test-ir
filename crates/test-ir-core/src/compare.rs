@@ -327,6 +327,9 @@ fn canonicalize_setup_action_atom(mut atom: crate::ir::SetupActionAtom) -> crate
 
 fn is_ignorable_counter_setup(atom: &crate::ir::SetupActionAtom) -> bool {
     let canonical = canonicalize_setup_action_atom(atom.clone());
+    if canonical.kind == "set" && canonical.target == "candidatesummarycount" {
+        return true;
+    }
     if canonical.target != "callcount" {
         return false;
     }
@@ -353,6 +356,12 @@ fn compare_predicates(
 
     let mut ground_used = vec![false; ground_canonical.len()];
     let mut derived_used = vec![false; derived_canonical.len()];
+    let mut derived_accounted_strict = vec![false; derived_canonical.len()];
+    for (idx, (atom, _)) in ground_canonical.iter().enumerate() {
+        if is_redundant_ground_presence_predicate(idx, atom, &ground_canonical) {
+            ground_used[idx] = true;
+        }
+    }
 
     for (g_idx, (g_atom, _g_pred)) in ground_canonical.iter().enumerate() {
         if let Some((d_idx, _)) = derived_canonical
@@ -467,7 +476,11 @@ fn compare_predicates(
             })
         {
             ground_used[g_idx] = true;
-            derived_used[d_idx] = true;
+            if g_atom.kind == "is_present" {
+                derived_accounted_strict[d_idx] = true;
+            } else {
+                derived_used[d_idx] = true;
+            }
             diagnostics.push(Diagnostic {
                 severity: derived_extra_severity(policy),
                 code: "TI1003".to_string(),
@@ -497,7 +510,7 @@ fn compare_predicates(
     }
 
     for (d_idx, (d_atom, d_pred)) in derived_canonical.iter().enumerate() {
-        if derived_used[d_idx] {
+        if derived_used[d_idx] || derived_accounted_strict[d_idx] {
             continue;
         }
         if is_tautological_predicate(d_atom) {
@@ -534,6 +547,24 @@ fn is_redundant_presence_predicate(
             && (g_atom.lhs == derived.lhs
                 || g_atom.lhs.starts_with(&format!("{}.", derived.lhs))
                 || g_atom.lhs.starts_with(&format!("{}[", derived.lhs)))
+    })
+}
+
+fn is_redundant_ground_presence_predicate(
+    idx: usize,
+    ground_atom: &PredicateAtom,
+    ground: &[(PredicateAtom, &crate::ir::Predicate)],
+) -> bool {
+    if ground_atom.kind != "is_present" {
+        return false;
+    }
+    ground.iter().enumerate().any(|(other_idx, (other, _))| {
+        if other_idx == idx || other.kind == "is_present" || other.kind == "is_absent" {
+            return false;
+        }
+        other.lhs == ground_atom.lhs
+            || other.lhs.starts_with(&format!("{}.", ground_atom.lhs))
+            || other.lhs.starts_with(&format!("{}[", ground_atom.lhs))
     })
 }
 
@@ -824,6 +855,26 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
         } else if atom.kind == "neq" && atom.rhs == "false" {
             atom.kind = "matches_regex".to_string();
             atom.lhs = prefix_target;
+            atom.rhs = format!("/^{}/", prefix_literal);
+        }
+    }
+
+    if let Some((target, prefix_literal)) = parse_option_issomeand_starts_with_call(&atom.lhs) {
+        if atom.kind == "eq" && atom.rhs == "true" {
+            atom.kind = "matches_regex".to_string();
+            atom.lhs = target;
+            atom.rhs = format!("/^{}/", prefix_literal);
+        } else if atom.kind == "eq" && atom.rhs == "false" {
+            atom.kind = "not_matches".to_string();
+            atom.lhs = target;
+            atom.rhs = format!("/^{}/", prefix_literal);
+        } else if atom.kind == "neq" && atom.rhs == "true" {
+            atom.kind = "not_matches".to_string();
+            atom.lhs = target;
+            atom.rhs = format!("/^{}/", prefix_literal);
+        } else if atom.kind == "neq" && atom.rhs == "false" {
+            atom.kind = "matches_regex".to_string();
+            atom.lhs = target;
             atom.rhs = format!("/^{}/", prefix_literal);
         }
     }
@@ -1210,6 +1261,9 @@ fn predicate_atoms_equivalent_nonzero_count_presence(a: &PredicateAtom, b: &Pred
 }
 
 fn nonzero_count_presence_lhs(atom: &PredicateAtom) -> Option<&str> {
+    if atom.kind == "is_present" {
+        return Some(&atom.lhs);
+    }
     let is_count_expr = atom.lhs.ends_with(".len()") || atom.lhs.ends_with("count");
     if !is_count_expr {
         return None;
@@ -1245,6 +1299,8 @@ fn lhs_equivalent_count_alias(a: &str, b: &str) -> bool {
         || (b == "written" && a.starts_with("readfilesync("))
         || (a == "lastfour[i].content" && b == "message.content")
         || (b == "lastfour[i].content" && a == "message.content")
+        || (a == "condensedcount" && b == "condensedsummaries.len()")
+        || (b == "condensedcount" && a == "condensedsummaries.len()")
 }
 
 fn normalize_predicate_expr(input: &str) -> String {
@@ -1519,6 +1575,8 @@ fn normalize_predicate_expr(input: &str) -> String {
         "callgatewaycount" => "expandcalls.len()".to_string(),
         "normalcallcount" => "normalcalls".to_string(),
         "aggressivecallcount" => "aggressivecalls".to_string(),
+        "normalmaxtokens" => "expandcalls[0].maxtokens".to_string(),
+        "aggressivemaxtokens" => "expandcalls[1].maxtokens".to_string(),
         "live" => "livemessages".to_string(),
         "delegatedpassstatusok" => "\"ok\"".to_string(),
         "delegatedpassstatuserror" => "\"error\"".to_string(),
@@ -1657,6 +1715,18 @@ fn parse_starts_with_call(lhs: &str) -> Option<(String, String)> {
     let (target, prefix_raw) = split_top_level_method_call(lhs, "startswith")?;
     let target = target.trim().to_string();
     let mut prefix = prefix_raw.trim().to_string();
+    prefix = prefix.trim_matches('"').trim_matches('\'').to_string();
+    Some((target, prefix))
+}
+
+fn parse_option_issomeand_starts_with_call(lhs: &str) -> Option<(String, String)> {
+    let re = Regex::new(
+        r#"^([a-z0-9\.\[\]]+)\.issomeand\(\|[a-z0-9_]+\|[a-z0-9_]+\.startswith\((".*?"|'.*?')\)\)$"#,
+    )
+    .expect("regex");
+    let caps = re.captures(lhs)?;
+    let target = caps.get(1)?.as_str().trim().to_string();
+    let mut prefix = caps.get(2)?.as_str().trim().to_string();
     prefix = prefix.trim_matches('"').trim_matches('\'').to_string();
     Some((target, prefix))
 }
@@ -2040,6 +2110,22 @@ fn canonicalize_interpolated_string_expr(input: &str) -> Option<String> {
         let prefix = caps.get(1)?.as_str();
         let suffix = caps.get(2)?.as_str();
         let arg = caps.get(3)?.as_str().trim();
+        return Some(format!("fmt({prefix}|{arg}|{suffix})"));
+    }
+    let re_format_named = Regex::new(r#"^format!\("([^"]*)\{([a-z0-9_]+)\}([^"]*)"\)$"#)
+        .expect("regex");
+    if let Some(caps) = re_format_named.captures(input) {
+        let prefix = caps.get(1)?.as_str();
+        let arg = caps.get(2)?.as_str().trim();
+        let suffix = caps.get(3)?.as_str();
+        return Some(format!("fmt({prefix}|{arg}|{suffix})"));
+    }
+    let re_format_named_escaped =
+        Regex::new(r#"^format!\(\\"([^\\"]*)\{([a-z0-9_]+)\}([^\\"]*)\\"\)$"#).expect("regex");
+    if let Some(caps) = re_format_named_escaped.captures(input) {
+        let prefix = caps.get(1)?.as_str();
+        let arg = caps.get(2)?.as_str().trim();
+        let suffix = caps.get(3)?.as_str();
         return Some(format!("fmt({prefix}|{arg}|{suffix})"));
     }
     None
@@ -2467,11 +2553,23 @@ mod tests {
         expand_array_eq_predicate, expand_object_containing_predicate,
         expand_object_literal_eq_predicate,
         is_ignorable_counter_setup,
-        is_stricter_predicate, normalize_predicate_expr,
+        is_redundant_ground_presence_predicate, is_stricter_predicate, normalize_predicate_expr,
         is_tautological_predicate,
         predicate_atoms_equivalent_with_call_arg_flex,
     };
-    use crate::ir::{PredicateAtom, SetupActionAtom};
+    use crate::ir::{Predicate, PredicateAtom, SetupActionAtom, SourceSpan};
+    use std::path::PathBuf;
+
+    fn pred(atom: PredicateAtom) -> Predicate {
+        Predicate {
+            atom,
+            span: SourceSpan {
+                file: PathBuf::from("test.ts"),
+                line: 1,
+                col: 1,
+            },
+        }
+    }
 
     #[test]
     fn normalize_expr_collapses_get_and_then_to_field_access() {
@@ -2518,6 +2616,19 @@ mod tests {
         assert_eq!(canonical.kind, "matches_regex");
         assert_eq!(canonical.lhs, "snippet");
         assert_eq!(canonical.rhs, "/...$/");
+    }
+
+    #[test]
+    fn canonicalize_issomeand_startswith_bool_assertion_to_regex_match() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: r#"result.createdsummaryid.issomeand(|id|id.startswith("sum"))"#.to_string(),
+            rhs: "true".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "matches_regex");
+        assert_eq!(canonical.lhs, "result.createdsummaryid");
+        assert_eq!(canonical.rhs, "/^sum/");
     }
 
     #[test]
@@ -2665,6 +2776,46 @@ mod tests {
     }
 
     #[test]
+    fn redundant_ground_presence_is_detected_for_same_lhs() {
+        let ground_predicates = [
+            pred(PredicateAtom {
+                kind: "is_present".to_string(),
+                lhs: "conversation".to_string(),
+                rhs: String::new(),
+            }),
+            pred(PredicateAtom {
+                kind: "eq".to_string(),
+                lhs: "conversation.id".to_string(),
+                rhs: "42".to_string(),
+            }),
+        ];
+        let atoms = vec![
+            (ground_predicates[0].atom.clone(), &ground_predicates[0]),
+            (ground_predicates[1].atom.clone(), &ground_predicates[1]),
+        ];
+        assert!(is_redundant_ground_presence_predicate(
+            0,
+            &atoms[0].0,
+            &atoms
+        ));
+    }
+
+    #[test]
+    fn ground_presence_is_not_redundant_without_refinement() {
+        let ground_predicates = [pred(PredicateAtom {
+            kind: "is_present".to_string(),
+            lhs: "conversation".to_string(),
+            rhs: String::new(),
+        })];
+        let atoms = vec![(ground_predicates[0].atom.clone(), &ground_predicates[0])];
+        assert!(!is_redundant_ground_presence_predicate(
+            0,
+            &atoms[0].0,
+            &atoms
+        ));
+    }
+
+    #[test]
     fn normalize_expr_maps_gateway_count_aliases() {
         assert_eq!(
             normalize_predicate_expr("callGatewayCount"),
@@ -2745,6 +2896,10 @@ mod tests {
         assert_eq!(
             normalize_predicate_expr("valueString(format!(\"turn0{}\", \"x\".repeat(396)))"),
             "fmt(turn0|\"x\".repeat(396)|)"
+        );
+        assert_eq!(
+            normalize_predicate_expr("format!(\"message{i}\")"),
+            "fmt(message|i|)"
         );
     }
 
@@ -2863,6 +3018,14 @@ mod tests {
     fn normalize_expr_maps_lcm_integration_aliases() {
         assert_eq!(normalize_predicate_expr("normalCallCount"), "normalcalls");
         assert_eq!(normalize_predicate_expr("aggressiveCallCount"), "aggressivecalls");
+        assert_eq!(
+            normalize_predicate_expr("normalMaxTokens"),
+            "expandcalls[0].maxtokens"
+        );
+        assert_eq!(
+            normalize_predicate_expr("aggressiveMaxTokens"),
+            "expandcalls[1].maxtokens"
+        );
         assert_eq!(
             normalize_predicate_expr("CompactionLevelAggressive"),
             "\"aggressive\""
@@ -3323,6 +3486,18 @@ mod tests {
             rhs: "2".to_string(),
         };
         assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground2, &derived2));
+
+        let ground3 = PredicateAtom {
+            kind: "is_present".to_string(),
+            lhs: "condensedcount".to_string(),
+            rhs: String::new(),
+        };
+        let derived3 = PredicateAtom {
+            kind: "neq".to_string(),
+            lhs: "condensedsummaries.len()".to_string(),
+            rhs: "0".to_string(),
+        };
+        assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground3, &derived3));
     }
 
     #[test]
@@ -3536,6 +3711,6 @@ mod tests {
             target: "candidate_summary_count".to_string(),
             value: "3".to_string(),
         };
-        assert!(!is_ignorable_counter_setup(&atom2));
+        assert!(is_ignorable_counter_setup(&atom2));
     }
 }

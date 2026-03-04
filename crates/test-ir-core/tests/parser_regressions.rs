@@ -157,6 +157,35 @@ it("named object lower", () => {
 }
 
 #[test]
+fn ts_to_equal_named_helper_result_binding_lowers_scalar_object_fields() {
+    let suite = compile_ts(
+        r#"import { expect, it } from "vitest";
+it("named helper result lower", () => {
+  const expectedResult = makeExpansionResult({
+    expansions: [{ summaryId: "sum_a" }],
+    totalTokens: 100,
+    status: "ok",
+  });
+  const result = expectedResult;
+  expect(result).toEqual(expectedResult);
+});
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms
+        .iter()
+        .any(|a| a.kind == "eq" && a.lhs == "result.totaltokens" && a.rhs == "100"));
+    assert!(atoms
+        .iter()
+        .any(|a| a.kind == "eq" && a.lhs == "result.status" && a.rhs == "\"ok\""));
+    assert!(!atoms
+        .iter()
+        .any(|a| a.kind == "eq" && a.lhs == "result.expansions"));
+}
+
+#[test]
 fn ts_setup_actions_parse_postfix_increments() {
     let suite = compile_ts(
         r#"import { it } from "vitest";
