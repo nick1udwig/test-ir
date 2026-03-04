@@ -1,17 +1,18 @@
-//! Placeholder core crate for the test-ir project scaffold.
-//! Comparator and plugin logic are intentionally not implemented yet.
+mod compare;
+mod diagnostics;
+mod harness;
+mod ir;
+mod plugins;
 
-/// Returns the crate version. Useful as a tiny smoke-test surface.
+pub use compare::{
+    compare, CompareInput, ComparePolicy, CompareReport, CompareStatus, DerivedStricterMode,
+};
+pub use diagnostics::{render_diagnostic, render_report};
+pub use harness::{run_harness_manifest, HarnessCase, HarnessManifest, HarnessRunResult};
+pub use ir::{NormalizedTestCase, Predicate, SetupAction, SourceSpan, SuiteIr};
+pub use plugins::{compile_suite, normalize_name, PluginId};
+
+/// Returns the crate version.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::version;
-
-    #[test]
-    fn version_is_non_empty() {
-        assert!(!version().is_empty());
-    }
 }
