@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use regex::Regex;
+use serde_json::Value as JsonValue;
 
 use crate::diagnostics::{Diagnostic, Severity};
 use crate::ir::{NormalizedTestCase, PredicateAtom, SuiteIr};
@@ -1045,6 +1046,9 @@ fn normalize_predicate_expr(input: &str) -> String {
     while s.ends_with(',') {
         s.pop();
     }
+    if let Some(canonical) = canonicalize_interpolated_string_expr(&s) {
+        s = canonical;
+    }
     s = s.replace("await", "");
     s = s.replace("::", "");
     s = s.replace('_', "");
@@ -1576,8 +1580,54 @@ fn normalize_quoted_string_literal(input: &str) -> Option<String> {
         inner = inner.replace("\\\"", "\"");
         inner = inner.replace("\\'", "'");
     }
+    if let Some(canonical_json) = canonicalize_json_text_if_possible(&inner) {
+        inner = canonical_json;
+    }
     let escaped = inner.replace('\\', "\\\\").replace('"', "\\\"");
     Some(format!("\"{}\"", escaped))
+}
+
+fn canonicalize_json_text_if_possible(input: &str) -> Option<String> {
+    let parsed: JsonValue = serde_json::from_str(input).ok()?;
+    let sorted = sort_json_value(parsed);
+    serde_json::to_string(&sorted).ok()
+}
+
+fn sort_json_value(value: JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Object(map) => {
+            let mut entries: Vec<(String, JsonValue)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut out = serde_json::Map::new();
+            for (k, v) in entries {
+                out.insert(k, sort_json_value(v));
+            }
+            JsonValue::Object(out)
+        }
+        JsonValue::Array(items) => {
+            JsonValue::Array(items.into_iter().map(sort_json_value).collect())
+        }
+        other => other,
+    }
+}
+
+fn canonicalize_interpolated_string_expr(input: &str) -> Option<String> {
+    let re_backtick =
+        Regex::new(r"^`([^`]*)\$\{(.+)\}([^`]*)`$").expect("regex");
+    if let Some(caps) = re_backtick.captures(input) {
+        let prefix = caps.get(1)?.as_str();
+        let arg = caps.get(2)?.as_str().trim();
+        let suffix = caps.get(3)?.as_str();
+        return Some(format!("fmt({prefix}|{arg}|{suffix})"));
+    }
+    let re_format = Regex::new(r#"^format!\("([^"]*)\{\}([^"]*)",(.+)\)$"#).expect("regex");
+    if let Some(caps) = re_format.captures(input) {
+        let prefix = caps.get(1)?.as_str();
+        let suffix = caps.get(2)?.as_str();
+        let arg = caps.get(3)?.as_str().trim();
+        return Some(format!("fmt({prefix}|{arg}|{suffix})"));
+    }
+    None
 }
 
 fn normalize_sanitize_query_rhs(input: &str) -> String {
@@ -2153,6 +2203,14 @@ mod tests {
             normalize_predicate_expr("messages[0].createdAt.toIso()))"),
             "messages[0].createdat.toiso()"
         );
+        assert_eq!(
+            normalize_predicate_expr("`turn0${\"x\".repeat(396)}`"),
+            "fmt(turn0|\"x\".repeat(396)|)"
+        );
+        assert_eq!(
+            normalize_predicate_expr("format!(\"turn0{}\", \"x\".repeat(396))"),
+            "fmt(turn0|\"x\".repeat(396)|)"
+        );
     }
 
     #[test]
@@ -2489,6 +2547,17 @@ mod tests {
         assert_eq!(canonical.kind, "eq");
         assert_eq!(canonical.lhs, "moderate.ratio");
         assert_eq!(canonical.rhs, "expansionroutingthresholds.moderatetokenriskratio");
+    }
+
+    #[test]
+    fn canonicalize_json_string_literals_with_stable_key_order() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "messages[0].content".to_string(),
+            rhs: "\"{\\\"status\\\":\\\"ok\\\",\\\"count\\\":2}\"".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.rhs, "\"{\\\"count\\\":2,\\\"status\\\":\\\"ok\\\"}\"");
     }
 
     #[test]
