@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -285,53 +285,101 @@ fn compare_predicates(
     policy: ComparePolicy,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let mut ground_counts: HashMap<PredicateAtom, Vec<_>> = HashMap::new();
-    for p in &ground.predicates {
-        ground_counts
-            .entry(canonicalize_predicate_atom(p.atom.clone()))
-            .or_default()
-            .push(p);
-    }
-    let mut derived_counts: HashMap<PredicateAtom, Vec<_>> = HashMap::new();
-    for p in &derived.predicates {
-        derived_counts
-            .entry(canonicalize_predicate_atom(p.atom.clone()))
-            .or_default()
-            .push(p);
-    }
+    let ground_canonical: Vec<(PredicateAtom, &crate::ir::Predicate)> = ground
+        .predicates
+        .iter()
+        .map(|p| (canonicalize_predicate_atom(p.atom.clone()), p))
+        .collect();
+    let derived_canonical: Vec<(PredicateAtom, &crate::ir::Predicate)> = derived
+        .predicates
+        .iter()
+        .map(|p| (canonicalize_predicate_atom(p.atom.clone()), p))
+        .collect();
 
-    for (atom, g_list) in &ground_counts {
-        let d_count = derived_counts.get(atom).map_or(0, |v| v.len());
-        if g_list.len() > d_count {
-            for p in g_list.iter().skip(d_count) {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Error,
-                    code: "TI1001".to_string(),
-                    message: format!("predicate missing in derived for {}", ground.key),
-                    ground_span: Some(p.span.clone()),
-                    derived_span: None,
-                    notes: vec![format!("missing predicate: {:?}", atom)],
-                    help: Some("add equivalent derived predicate".to_string()),
-                });
-            }
+    let mut ground_used = vec![false; ground_canonical.len()];
+    let mut derived_used = vec![false; derived_canonical.len()];
+
+    for (g_idx, (g_atom, _g_pred)) in ground_canonical.iter().enumerate() {
+        if let Some((d_idx, _)) = derived_canonical
+            .iter()
+            .enumerate()
+            .find(|(idx, (d_atom, _))| !derived_used[*idx] && d_atom == g_atom)
+        {
+            ground_used[g_idx] = true;
+            derived_used[d_idx] = true;
         }
     }
 
-    for (atom, d_list) in &derived_counts {
-        let g_count = ground_counts.get(atom).map_or(0, |v| v.len());
-        if d_list.len() > g_count {
-            for p in d_list.iter().skip(g_count) {
-                diagnostics.push(Diagnostic {
-                    severity: derived_extra_severity(policy),
-                    code: "TI1002".to_string(),
-                    message: format!("extra predicate in derived for {}", ground.key),
-                    ground_span: None,
-                    derived_span: Some(p.span.clone()),
-                    notes: vec![format!("extra predicate: {:?}", atom)],
-                    help: Some("remove extra derived predicate or relax strictness policy".to_string()),
-                });
-            }
+    for (g_idx, (g_atom, g_pred)) in ground_canonical.iter().enumerate() {
+        if ground_used[g_idx] {
+            continue;
         }
+
+        if let Some((d_idx, (d_atom, d_pred))) = derived_canonical
+            .iter()
+            .enumerate()
+            .find(|(idx, (d_atom, _))| {
+                !derived_used[*idx] && is_stricter_predicate(g_atom, d_atom)
+            })
+        {
+            ground_used[g_idx] = true;
+            derived_used[d_idx] = true;
+            diagnostics.push(Diagnostic {
+                severity: derived_extra_severity(policy),
+                code: "TI1003".to_string(),
+                message: format!("derived predicate is stricter than ground_truth for {}", ground.key),
+                ground_span: Some(g_pred.span.clone()),
+                derived_span: Some(d_pred.span.clone()),
+                notes: vec![
+                    format!("ground predicate: {:?}", g_atom),
+                    format!("derived stricter predicate: {:?}", d_atom),
+                ],
+                help: Some(
+                    "relax derived predicate to exact ground_truth behavior, or run with --derived-stricter warning".to_string(),
+                ),
+            });
+            continue;
+        }
+
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            code: "TI1001".to_string(),
+            message: format!("predicate missing in derived for {}", ground.key),
+            ground_span: Some(g_pred.span.clone()),
+            derived_span: None,
+            notes: vec![format!("missing predicate: {:?}", g_atom)],
+            help: Some("add equivalent derived predicate".to_string()),
+        });
+    }
+
+    for (d_idx, (d_atom, d_pred)) in derived_canonical.iter().enumerate() {
+        if derived_used[d_idx] {
+            continue;
+        }
+        diagnostics.push(Diagnostic {
+            severity: derived_extra_severity(policy),
+            code: "TI1002".to_string(),
+            message: format!("extra predicate in derived for {}", ground.key),
+            ground_span: None,
+            derived_span: Some(d_pred.span.clone()),
+            notes: vec![format!("extra predicate: {:?}", d_atom)],
+            help: Some("remove extra derived predicate or relax strictness policy".to_string()),
+        });
+    }
+}
+
+fn is_stricter_predicate(ground: &PredicateAtom, derived: &PredicateAtom) -> bool {
+    if ground.lhs != derived.lhs {
+        return false;
+    }
+    let g_num = ground.rhs.parse::<i64>().ok();
+    let d_num = derived.rhs.parse::<i64>().ok();
+    match (ground.kind.as_str(), derived.kind.as_str(), g_num, d_num) {
+        ("gte", "eq", Some(g), Some(d)) => g == d,
+        ("lte", "eq", Some(g), Some(d)) => g == d,
+        ("gt", "eq", Some(g), Some(d)) => d > g,
+        ("lt", "eq", Some(g), Some(d)) => d < g,
+        _ => false,
     }
 }
 
@@ -394,6 +442,29 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
             atom.rhs = format!("/^{}/", prefix_literal);
         }
     }
+
+    if (atom.kind == "eq" || atom.kind == "neq")
+        && (atom.rhs == "true" || atom.rhs == "false")
+        && let Some((lhs, op, rhs)) = parse_binary_comparison(&atom.lhs)
+    {
+        let bool_expected_true = match (atom.kind.as_str(), atom.rhs.as_str()) {
+            ("eq", "true") => true,
+            ("eq", "false") => false,
+            ("neq", "true") => false,
+            ("neq", "false") => true,
+            _ => true,
+        };
+        let effective_op = if bool_expected_true {
+            op
+        } else {
+            invert_comparison_op(op)
+        };
+        if let Some(kind) = comparison_kind_for_op(effective_op) {
+            atom.kind = kind.to_string();
+            atom.lhs = lhs;
+            atom.rhs = rhs;
+        }
+    }
     atom
 }
 
@@ -411,6 +482,9 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("vec<string>::new()", "[]");
     s = s.replace("vec<string>new()", "[]");
     s = s.replace("durationmilliseconds", "");
+    s = s.replace(".calls().len()", "calls.len()");
+    s = s.replace(".andthen(value)", "");
+    s = s.replace(".andthen(v)", "");
     s = s.replace("torfc3339()", "toiso()");
     s = s.replace("toisostring()", "toiso()");
     s = strip_balanced_wrappers(&s);
@@ -443,6 +517,8 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = re_nested_calls.replace_all(&s, "${2}calls").to_string();
     let re_single_calls = Regex::new(r"\b([a-z0-9]+)\.calls").expect("regex");
     s = re_single_calls.replace_all(&s, "${1}calls").to_string();
+    let re_calls_fn_len = Regex::new(r"([a-z0-9]+calls)\(\)\.len\(\)").expect("regex");
+    s = re_calls_fn_len.replace_all(&s, "$1.len()").to_string();
     let re_call_double_index = Regex::new(r"([a-z0-9]+calls\[[0-9]+\])\[[0-9]+\]").expect("regex");
     s = re_call_double_index.replace_all(&s, "$1").to_string();
 
@@ -458,6 +534,40 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace(".tolowercase()", ".tolowercase()");
     s = s.replace("result.detailsas", "result.details");
     s = s.replace("detailsas", "details");
+    if s.starts_with("retrieval.") && s.contains("calls") {
+        s = s.trim_start_matches("retrieval.").to_string();
+    }
+    if s.starts_with("deps.") && s.contains("calls") {
+        s = s.trim_start_matches("deps.").to_string();
+    }
+    if s.starts_with("snapshot.") {
+        s = format!(
+            "getexpansiondelegationtelemetrysnapshotfortests().{}",
+            s.trim_start_matches("snapshot.")
+        );
+    }
+    if s.starts_with("calls.") {
+        s = format!("expandcalls.{}", s.trim_start_matches("calls."));
+    } else if s.starts_with("calls[") {
+        s = format!("expand{}", s);
+    }
+    s = s.replace(".andthen(value)", "");
+    s = s.replace(".andthen(v)", "");
+    s = match s.as_str() {
+        "ok" => "result.ok".to_string(),
+        "compacted" => "result.compacted".to_string(),
+        "estimatedtokens" => "result.estimatedtokens".to_string(),
+        "messages" => "result.messages".to_string(),
+        "status" => "result.status".to_string(),
+        "re" => "result.re".to_string(),
+        _ => s,
+    };
+    let re_enum_action = Regex::new(r"^lcm[a-z0-9]*action([a-z0-9]+)$").expect("regex");
+    if let Some(caps) = re_enum_action.captures(&s)
+        && let Some(suffix) = caps.get(1)
+    {
+        s = format!("\"{}\"", suffix.as_str());
+    }
 
     s
 }
@@ -481,6 +591,102 @@ fn parse_starts_with_call(lhs: &str) -> Option<(String, String)> {
     let mut prefix = caps.get(2)?.as_str().trim().to_string();
     prefix = prefix.trim_matches('"').trim_matches('\'').to_string();
     Some((target, prefix))
+}
+
+fn parse_binary_comparison(input: &str) -> Option<(String, &'static str, String)> {
+    for op in ["==", "!=", ">=", "<=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_once_top_level(input, op) {
+            return Some((lhs.to_string(), op, rhs.to_string()));
+        }
+    }
+    None
+}
+
+fn split_once_top_level<'a>(input: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth_paren = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut depth_brace = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = input.as_bytes();
+    let op_bytes = op.as_bytes();
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if in_single || in_double {
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            _ => {}
+        }
+        if depth_paren == 0
+            && depth_bracket == 0
+            && depth_brace == 0
+            && i + op_bytes.len() <= bytes.len()
+            && &bytes[i..i + op_bytes.len()] == op_bytes
+        {
+            let lhs = input[..i].trim();
+            let rhs = input[i + op_bytes.len()..].trim();
+            if !lhs.is_empty() && !rhs.is_empty() {
+                return Some((lhs, rhs));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn invert_comparison_op(op: &str) -> &str {
+    match op {
+        "==" => "!=",
+        "!=" => "==",
+        ">" => "<=",
+        "<" => ">=",
+        ">=" => "<",
+        "<=" => ">",
+        _ => op,
+    }
+}
+
+fn comparison_kind_for_op(op: &str) -> Option<&'static str> {
+    match op {
+        "==" => Some("eq"),
+        "!=" => Some("neq"),
+        ">" => Some("gt"),
+        "<" => Some("lt"),
+        ">=" => Some("gte"),
+        "<=" => Some("lte"),
+        _ => None,
+    }
 }
 
 fn strip_balanced_wrappers(input: &str) -> String {
@@ -622,7 +828,10 @@ mod tests {
     fn normalize_expr_collapses_get_and_then_to_field_access() {
         let normalized =
             normalize_predicate_expr(r#"snapshot.get("timeout").and_then(|v| v.as_i64())"#);
-        assert_eq!(normalized, "snapshot.timeout");
+        assert_eq!(
+            normalized,
+            "getexpansiondelegationtelemetrysnapshotfortests().timeout"
+        );
     }
 
     #[test]
@@ -653,6 +862,47 @@ mod tests {
         assert_eq!(
             normalize_predicate_expr("mockRetrieval.grep.calls[0].conversationId"),
             "grepcalls[0].conversationid"
+        );
+    }
+
+    #[test]
+    fn canonicalize_bool_comparison_in_lhs() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "retrieval.expandcalls.len()==0".to_string(),
+            rhs: "true".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "eq");
+        assert_eq!(canonical.lhs, "expandcalls.len()");
+        assert_eq!(canonical.rhs, "0");
+    }
+
+    #[test]
+    fn normalize_expr_maps_snapshot_alias_and_action_enum() {
+        assert_eq!(
+            normalize_predicate_expr("snapshot.timeout"),
+            "getexpansiondelegationtelemetrysnapshotfortests().timeout"
+        );
+        assert_eq!(
+            normalize_predicate_expr("LcmExpansionRoutingActionExpandShallow"),
+            "\"expandshallow\""
+        );
+    }
+
+    #[test]
+    fn normalize_expr_handles_calls_alias_and_calls_len_function_form() {
+        assert_eq!(
+            normalize_predicate_expr("calls.len()"),
+            "expandcalls.len()"
+        );
+        assert_eq!(
+            normalize_predicate_expr("calls[0].tokenCap"),
+            "expandcalls[0].tokencap"
+        );
+        assert_eq!(
+            normalize_predicate_expr("completecalls().len()"),
+            "completecalls.len()"
         );
     }
 }

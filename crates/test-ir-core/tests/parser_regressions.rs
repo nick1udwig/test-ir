@@ -98,4 +98,3 @@ fn not_equal() {
     let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
     assert!(atoms.iter().any(|a| a.kind == "neq" && a.lhs == "value" && a.rhs == "5"));
 }
-
