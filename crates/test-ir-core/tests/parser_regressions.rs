@@ -247,6 +247,28 @@ fn presence_from_expect_binding() {
 }
 
 #[test]
+fn rust_let_expect_binding_for_file_id_emits_presence_predicate() {
+    let suite = compile_rust(
+        r#"#[test]
+fn presence_from_file_id_binding() {
+    let file_id = Regex::new("file_[a-z0-9]+")
+        .expect("regex")
+        .find("file_deadbeef")
+        .map(|m| m.as_str().to_string())
+        .expect("file id");
+    assert_eq!(file_id, "file_deadbeef");
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms
+        .iter()
+        .any(|a| a.kind == "is_present" && a.lhs == "fileid" && a.rhs.is_empty()));
+}
+
+#[test]
 fn rust_let_expect_binding_does_not_emit_generic_conversation_presence() {
     let suite = compile_rust(
         r#"#[test]

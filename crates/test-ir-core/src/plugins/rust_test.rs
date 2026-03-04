@@ -228,6 +228,7 @@ fn should_emit_presence_for_binding(name: &str, rhs: &str) -> bool {
     let n = normalize_expr(name);
     if n == "leafsummary"
         || n == "storedfile"
+        || n == "fileid"
         || n == "fileidmatch"
         || n == "describeresult"
         || n == "createdsummary"

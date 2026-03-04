@@ -1604,6 +1604,7 @@ fn normalize_predicate_expr(input: &str) -> String {
         "status" => "result.status".to_string(),
         "reason" => "result.reason".to_string(),
         "firstsource" => "firstsourcetext".to_string(),
+        "fileid" => "fileidmatch".to_string(),
         "re" => "result.re".to_string(),
         "callcount" => "expandcalls.len()".to_string(),
         "callgatewaycount" => "expandcalls.len()".to_string(),
@@ -3251,6 +3252,7 @@ mod tests {
             normalize_predicate_expr("describeResult.summary.content"),
             "result.summary.content"
         );
+        assert_eq!(normalize_predicate_expr("file_id"), "fileidmatch");
         assert_eq!(normalize_predicate_expr("content"), "messages[0].content");
         assert_eq!(normalize_predicate_expr("err"), "error");
         assert_eq!(normalize_predicate_expr("last"), "lastagentmessage");
