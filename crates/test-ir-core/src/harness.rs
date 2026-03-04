@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use serde::Deserialize;
 
-use crate::compare::{compare, CompareInput, ComparePolicy, CompareStatus};
+use crate::compare::{CompareInput, ComparePolicy, CompareStatus, compare};
 use crate::plugins::PluginId;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

@@ -50,7 +50,10 @@ fn discover_files(root: &Path) -> Vec<PathBuf> {
 }
 
 fn normalized_file_stem(path: &Path) -> String {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
     let stem = name.strip_suffix(".rs").unwrap_or(name);
     normalize_name(stem)
 }
@@ -70,7 +73,9 @@ fn compile_file(
 
     for cap in test_re.captures_iter(src) {
         let Some(m) = cap.get(0) else { continue };
-        let Some(name_match) = cap.get(1) else { continue };
+        let Some(name_match) = cap.get(1) else {
+            continue;
+        };
         let raw_name = name_match.as_str().to_string();
         let normalized_name = normalize_name(&raw_name);
         let key = format!("{}::{}", file_stem, normalized_name);
@@ -107,21 +112,18 @@ fn compile_file(
 fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -> Vec<SetupAction> {
     let mut out = Vec::new();
 
-    let re_set =
-        Regex::new(
-            r"(?m)^\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([0-9]+)(?:_[A-Za-z0-9]+)?\s*;",
-        )
-            .expect("valid regex");
+    let re_set = Regex::new(
+        r"(?m)^\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([0-9]+)(?:_[A-Za-z0-9]+)?\s*;",
+    )
+    .expect("valid regex");
     let re_set_wrapped = Regex::new(
         r"(?m)^\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;\n]*new\(\s*([0-9]+)(?:_[A-Za-z0-9]+)?\s*\)\s*[^;\n]*;",
     )
     .expect("valid regex");
     let re_inc =
         Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+=\s*([0-9]+)\s*;").expect("regex");
-    let re_inc_wrapped = Regex::new(
-        r"(?m)^\s*\*?([A-Za-z_][A-Za-z0-9_]*)[^;\n]*\+=\s*([0-9]+)\s*;",
-    )
-    .expect("regex");
+    let re_inc_wrapped =
+        Regex::new(r"(?m)^\s*\*?([A-Za-z_][A-Za-z0-9_]*)[^;\n]*\+=\s*([0-9]+)\s*;").expect("regex");
 
     for cap in re_set.captures_iter(body) {
         let Some(m) = cap.get(0) else { continue };
@@ -211,10 +213,8 @@ fn parse_let_presence_predicates(
     body_offset: usize,
 ) -> Vec<Predicate> {
     let mut out = Vec::new();
-    let let_re = Regex::new(
-        r#"(?ms)let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);"#,
-    )
-    .expect("valid regex");
+    let let_re = Regex::new(r#"(?ms)let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);"#)
+        .expect("valid regex");
 
     for cap in let_re.captures_iter(body) {
         let Some(all) = cap.get(0) else { continue };
@@ -264,8 +264,8 @@ fn should_emit_presence_for_binding(name: &str, rhs: &str) -> bool {
 
 fn collect_simple_let_scalar_bindings(body: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let re = Regex::new(r#"(?m)\blet\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;\n]+)\s*;"#)
-        .expect("regex");
+    let re =
+        Regex::new(r#"(?m)\blet\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;\n]+)\s*;"#).expect("regex");
     for caps in re.captures_iter(body) {
         let Some(name) = caps.get(1) else {
             continue;
@@ -591,13 +591,9 @@ fn parse_assert_predicates(
         };
         let args = &body[open + 1..close];
         let cond = first_macro_arg(args).trim();
-        if let Some(pred) = parse_assert_condition(
-            cond,
-            file,
-            src,
-            body_offset + start,
-            scalar_bindings,
-        ) {
+        if let Some(pred) =
+            parse_assert_condition(cond, file, src, body_offset + start, scalar_bindings)
+        {
             out.push(pred);
         }
         cursor = close + 1;
@@ -713,7 +709,9 @@ fn map_match_variant_pattern_to_literal(pattern: &str) -> Option<&'static str> {
 
 fn is_panic_arm(arm_body: &str) -> bool {
     let normalized = normalize_expr(arm_body);
-    normalized.contains("panic!(") || normalized.contains("unreachable!(") || normalized.contains("todo!(")
+    normalized.contains("panic!(")
+        || normalized.contains("unreachable!(")
+        || normalized.contains("todo!(")
 }
 
 fn normalize_match_target_expr(expr: &str, literal: &str) -> String {
@@ -1056,10 +1054,16 @@ fn find_regex_new_open_paren(expr: &str) -> Option<usize> {
 
 fn parse_string_literal_value(input: &str) -> Option<String> {
     let trimmed = input.trim();
-    if let Some(inner) = trimmed.strip_prefix("r#\"").and_then(|s| s.strip_suffix("\"#")) {
+    if let Some(inner) = trimmed
+        .strip_prefix("r#\"")
+        .and_then(|s| s.strip_suffix("\"#"))
+    {
         return Some(inner.to_string());
     }
-    if let Some(inner) = trimmed.strip_prefix("r\"").and_then(|s| s.strip_suffix('"')) {
+    if let Some(inner) = trimmed
+        .strip_prefix("r\"")
+        .and_then(|s| s.strip_suffix('"'))
+    {
         return Some(inner.to_string());
     }
     let bytes = trimmed.as_bytes();

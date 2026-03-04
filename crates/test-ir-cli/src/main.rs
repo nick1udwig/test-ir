@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use test_ir_core::{
-    compare, render_report, run_harness_manifest, CompareInput, ComparePolicy, CompareStatus,
-    DerivedStricterMode, PluginId,
+    CompareInput, ComparePolicy, CompareStatus, DerivedStricterMode, PluginId, compare,
+    render_report, run_harness_manifest,
 };
 
 #[derive(Parser, Debug)]
@@ -93,7 +93,11 @@ fn run() -> Result<()> {
                     case.id,
                     case.expected_outcome,
                     case.actual_status.as_str(),
-                    if case.passed_expectation { "ok" } else { "mismatch" }
+                    if case.passed_expectation {
+                        "ok"
+                    } else {
+                        "mismatch"
+                    }
                 );
             }
             println!(

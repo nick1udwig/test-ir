@@ -50,7 +50,10 @@ fn discover_files(root: &Path) -> Vec<PathBuf> {
 }
 
 fn normalized_file_stem(path: &Path) -> String {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
     let stem = name
         .strip_suffix(".test.ts")
         .or_else(|| name.strip_suffix(".spec.ts"))
@@ -67,14 +70,15 @@ fn compile_file(
     let mut tests = Vec::new();
     let mut compile_errors = Vec::new();
 
-    let test_re = Regex::new(
-        r#"(?:it|test)\s*\(\s*["']([^"']+)["']\s*,\s*(?:async\s*)?\(\s*\)\s*=>\s*\{"#,
-    )
-    .expect("valid regex");
+    let test_re =
+        Regex::new(r#"(?:it|test)\s*\(\s*["']([^"']+)["']\s*,\s*(?:async\s*)?\(\s*\)\s*=>\s*\{"#)
+            .expect("valid regex");
 
     for cap in test_re.captures_iter(src) {
         let Some(m) = cap.get(0) else { continue };
-        let Some(name_match) = cap.get(1) else { continue };
+        let Some(name_match) = cap.get(1) else {
+            continue;
+        };
         let raw_name = name_match.as_str().to_string();
         let normalized_name = normalize_name(&raw_name);
         let key = format!("{}::{}", file_stem, normalized_name);
@@ -118,17 +122,14 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
     let re_set_var =
         Regex::new(r"(?m)^\s*(?:const|let)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([0-9]+)\s*;")
             .expect("valid regex");
-    let re_inc_obj =
-        Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\.value\s*\+=\s*([0-9]+)\s*;")
-            .expect("valid regex");
-    let re_inc_var =
-        Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+=\s*([0-9]+)\s*;")
-            .expect("valid regex");
-    let re_inc_obj_post =
-        Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\.value\s*\+\+\s*;")
-            .expect("valid regex");
-    let re_inc_var_post = Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\+\s*;")
+    let re_inc_obj = Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\.value\s*\+=\s*([0-9]+)\s*;")
         .expect("valid regex");
+    let re_inc_var =
+        Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+=\s*([0-9]+)\s*;").expect("valid regex");
+    let re_inc_obj_post =
+        Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\.value\s*\+\+\s*;").expect("valid regex");
+    let re_inc_var_post =
+        Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\+\s*;").expect("valid regex");
 
     for cap in re_set_obj.captures_iter(body) {
         let Some(m) = cap.get(0) else { continue };
@@ -231,7 +232,11 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 chain = skip_ws(body, chain);
                 continue;
             }
-            if body.get(chain..).unwrap_or_default().starts_with(".rejects") {
+            if body
+                .get(chain..)
+                .unwrap_or_default()
+                .starts_with(".rejects")
+            {
                 is_rejects = true;
                 chain += 8;
                 chain = skip_ws(body, chain);
@@ -286,11 +291,9 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 let arg_resolved = resolve_bound_scalar_literal(arg, &scalar_bindings);
                 let mut lhs_final = lhs.clone();
                 if (matcher == "toBe" || matcher == "toEqual") && !is_not {
-                    if let Some(object_src) = extract_object_like_arg(arg)
-                        .or_else(|| {
-                            resolve_bound_object_literal(arg, &object_bindings, &call_object_bindings)
-                        })
-                    {
+                    if let Some(object_src) = extract_object_like_arg(arg).or_else(|| {
+                        resolve_bound_object_literal(arg, &object_bindings, &call_object_bindings)
+                    }) {
                         let mut lowered_fields = 0usize;
                         for (key, value) in parse_object_fields(&object_src) {
                             lowered_fields += 1;
@@ -407,8 +410,10 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                             continue;
                         };
                         let arg_raw = first_argument(&body[chain + 1..arg_close]);
-                        let arg =
-                            normalize_expr(&resolve_bound_scalar_literal(arg_raw, &scalar_bindings));
+                        let arg = normalize_expr(&resolve_bound_scalar_literal(
+                            arg_raw,
+                            &scalar_bindings,
+                        ));
                         emitted.push(PredicateAtom {
                             kind: if is_not { "neq" } else { "eq" }.to_string(),
                             lhs: call_len_lhs,
@@ -457,7 +462,11 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 emitted.push(PredicateAtom {
                     kind: if is_not { "eq" } else { "gte" }.to_string(),
                     lhs: format!("{}.calls.len()", lhs),
-                    rhs: if is_not { "0".to_string() } else { "1".to_string() },
+                    rhs: if is_not {
+                        "0".to_string()
+                    } else {
+                        "1".to_string()
+                    },
                 });
 
                 if let Some(first_arg) = args.first() {
@@ -508,11 +517,9 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 };
                 let arg = first_argument(&body[chain + 1..arg_close]);
                 let arg_resolved = resolve_bound_scalar_literal(arg, &scalar_bindings);
-                if let Some(object_src) = extract_object_like_arg(arg)
-                    .or_else(|| {
-                        resolve_bound_object_literal(arg, &object_bindings, &call_object_bindings)
-                    })
-                {
+                if let Some(object_src) = extract_object_like_arg(arg).or_else(|| {
+                    resolve_bound_object_literal(arg, &object_bindings, &call_object_bindings)
+                }) {
                     for (key, value) in parse_object_fields(&object_src) {
                         emitted.push(PredicateAtom {
                             kind: "eq".to_string(),
@@ -930,8 +937,8 @@ fn split_top_level_args(args: &str) -> Vec<String> {
 
 fn collect_const_object_bindings(body: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let re = Regex::new(r#"(?m)\b(?:const|let)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{"#)
-        .expect("regex");
+    let re =
+        Regex::new(r#"(?m)\b(?:const|let)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{"#).expect("regex");
     let mut cursor = 0usize;
 
     while cursor < body.len() {
@@ -960,8 +967,8 @@ fn collect_const_object_bindings(body: &str) -> HashMap<String, String> {
 
 fn collect_const_scalar_bindings(body: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let re = Regex::new(r#"(?m)\bconst\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;\n]+)\s*;"#)
-        .expect("regex");
+    let re =
+        Regex::new(r#"(?m)\bconst\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;\n]+)\s*;"#).expect("regex");
     for caps in re.captures_iter(body) {
         let Some(name) = caps.get(1) else {
             continue;

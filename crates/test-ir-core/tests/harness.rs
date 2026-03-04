@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use tempfile::TempDir;
 use test_ir_core::{
-    compare, run_harness_manifest, CompareInput, ComparePolicy, CompareStatus, DerivedStricterMode,
-    PluginId,
+    CompareInput, ComparePolicy, CompareStatus, DerivedStricterMode, PluginId, compare,
+    run_harness_manifest,
 };
 
 fn repo_root() -> PathBuf {
@@ -129,10 +129,7 @@ describe("strict", () => {
     })
     .expect("compare error mode");
     assert_eq!(report_error.status, CompareStatus::Fail);
-    assert!(report_error
-        .diagnostics
-        .iter()
-        .any(|d| d.code == "TI1003"));
+    assert!(report_error.diagnostics.iter().any(|d| d.code == "TI1003"));
 
     let report_warning = compare(&CompareInput {
         ground_root,
@@ -145,8 +142,10 @@ describe("strict", () => {
     })
     .expect("compare warning mode");
     assert_eq!(report_warning.status, CompareStatus::PassWithWarnings);
-    assert!(report_warning
-        .diagnostics
-        .iter()
-        .any(|d| d.code == "TI1003"));
+    assert!(
+        report_warning
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TI1003")
+    );
 }

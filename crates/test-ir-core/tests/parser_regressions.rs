@@ -1,7 +1,7 @@
 use std::fs;
 
 use tempfile::TempDir;
-use test_ir_core::{compile_suite, PluginId};
+use test_ir_core::{PluginId, compile_suite};
 
 fn compile_ts(source: &str) -> test_ir_core::SuiteIr {
     let tmp = TempDir::new().expect("tempdir");
@@ -34,11 +34,17 @@ it("called with", () => {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
 
-    assert!(atoms.iter().any(|a| {
-        a.kind == "gte" && a.lhs == "complete.calls.len()" && a.rhs == "1"
-    }));
+    assert!(
+        atoms
+            .iter()
+            .any(|a| { a.kind == "gte" && a.lhs == "complete.calls.len()" && a.rhs == "1" })
+    );
     assert!(atoms.iter().any(|a| {
         a.kind == "eq" && a.lhs == "complete.calls[0].conversationid" && a.rhs == "42"
     }));
@@ -59,10 +65,16 @@ it("rejects", async () => {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms.iter().any(|a| {
-        a.kind == "contains" && a.lhs == "run().error" && a.rhs == "\"boom\""
-    }));
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| { a.kind == "contains" && a.lhs == "run().error" && a.rhs == "\"boom\"" })
+    );
 }
 
 #[test]
@@ -77,10 +89,16 @@ it("type", () => {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms.iter().any(|a| {
-        a.kind == "eq" && a.lhs == "typeofrawmessage" && a.rhs == "\"string\""
-    }));
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| { a.kind == "eq" && a.lhs == "typeofrawmessage" && a.rhs == "\"string\"" })
+    );
 }
 
 #[test]
@@ -95,10 +113,16 @@ it("scalar binding", () => {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms.iter().any(|a| {
-        a.kind == "eq" && a.lhs == "result.content" && a.rhs == "\"heartbeatok\""
-    }));
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| { a.kind == "eq" && a.lhs == "result.content" && a.rhs == "\"heartbeatok\"" })
+    );
 }
 
 #[test]
@@ -112,10 +136,16 @@ it("assistant literal", () => {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms.iter().any(|a| {
-        a.kind == "eq" && a.lhs == "\"assistant\"" && a.rhs == "\"assistant\""
-    }));
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| { a.kind == "eq" && a.lhs == "\"assistant\"" && a.rhs == "\"assistant\"" })
+    );
 }
 
 #[test]
@@ -131,7 +161,11 @@ it("object containing lower", () => {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
     assert!(atoms.iter().any(|a| {
         a.kind == "eq"
             && a.lhs.ends_with(".summaryid")
@@ -165,13 +199,21 @@ it("named object lower", () => {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
         .iter()
-        .any(|a| a.kind == "eq" && a.lhs == "result.totaltokens" && a.rhs == "100"));
-    assert!(atoms
-        .iter()
-        .any(|a| a.kind == "eq" && a.lhs == "result.status" && a.rhs == "\"ok\""));
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| a.kind == "eq" && a.lhs == "result.totaltokens" && a.rhs == "100")
+    );
+    assert!(
+        atoms
+            .iter()
+            .any(|a| a.kind == "eq" && a.lhs == "result.status" && a.rhs == "\"ok\"")
+    );
 }
 
 #[test]
@@ -191,16 +233,26 @@ it("named helper result lower", () => {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
         .iter()
-        .any(|a| a.kind == "eq" && a.lhs == "result.totaltokens" && a.rhs == "100"));
-    assert!(atoms
-        .iter()
-        .any(|a| a.kind == "eq" && a.lhs == "result.status" && a.rhs == "\"ok\""));
-    assert!(!atoms
-        .iter()
-        .any(|a| a.kind == "eq" && a.lhs == "result.expansions"));
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| a.kind == "eq" && a.lhs == "result.totaltokens" && a.rhs == "100")
+    );
+    assert!(
+        atoms
+            .iter()
+            .any(|a| a.kind == "eq" && a.lhs == "result.status" && a.rhs == "\"ok\"")
+    );
+    assert!(
+        !atoms
+            .iter()
+            .any(|a| a.kind == "eq" && a.lhs == "result.expansions")
+    );
 }
 
 #[test]
@@ -220,12 +272,16 @@ it("setup ++", () => {
         .iter()
         .map(|a| a.atom.clone())
         .collect();
-    assert!(setups
-        .iter()
-        .any(|a| a.kind == "set" && a.target == "callCount" && a.value == "0"));
-    assert!(setups
-        .iter()
-        .any(|a| a.kind == "inc" && a.target == "callCount" && a.value == "1"));
+    assert!(
+        setups
+            .iter()
+            .any(|a| a.kind == "set" && a.target == "callCount" && a.value == "0")
+    );
+    assert!(
+        setups
+            .iter()
+            .any(|a| a.kind == "inc" && a.target == "callCount" && a.value == "1")
+    );
 }
 
 #[test]
@@ -240,8 +296,16 @@ fn not_equal() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms.iter().any(|a| a.kind == "neq" && a.lhs == "value" && a.rhs == "5"));
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| a.kind == "neq" && a.lhs == "value" && a.rhs == "5")
+    );
 }
 
 #[test]
@@ -256,10 +320,16 @@ fn scalar_binding_rhs() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms.iter().any(|a| {
-        a.kind == "eq" && a.lhs == "message.content" && a.rhs == "\"heartbeatok\""
-    }));
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms.iter().any(|a| {
+            a.kind == "eq" && a.lhs == "message.content" && a.rhs == "\"heartbeatok\""
+        })
+    );
 }
 
 #[test]
@@ -274,10 +344,16 @@ fn scalar_binding_rhs_to_string() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms.iter().any(|a| {
-        a.kind == "eq" && a.lhs == "result.id" && a.rhs == "\"sumleafabc123\""
-    }));
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| { a.kind == "eq" && a.lhs == "result.id" && a.rhs == "\"sumleafabc123\"" })
+    );
 }
 
 #[test]
@@ -294,10 +370,16 @@ fn presence_from_expect_binding() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms.iter().any(|a| {
-        a.kind == "is_present" && a.lhs == "leafsummary" && a.rhs.is_empty()
-    }));
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| { a.kind == "is_present" && a.lhs == "leafsummary" && a.rhs.is_empty() })
+    );
 }
 
 #[test]
@@ -316,10 +398,16 @@ fn presence_from_file_id_binding() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
         .iter()
-        .any(|a| a.kind == "is_present" && a.lhs == "fileid" && a.rhs.is_empty()));
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| a.kind == "is_present" && a.lhs == "fileid" && a.rhs.is_empty())
+    );
 }
 
 #[test]
@@ -334,10 +422,16 @@ fn no_generic_presence_binding() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(!atoms.iter().any(|a| {
-        a.kind == "is_present" && a.lhs == "conversation" && a.rhs.is_empty()
-    }));
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        !atoms
+            .iter()
+            .any(|a| { a.kind == "is_present" && a.lhs == "conversation" && a.rhs.is_empty() })
+    );
 }
 
 #[test]
@@ -354,10 +448,16 @@ fn infers_presence() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms.iter().any(|a| {
-        a.kind == "is_present" && a.lhs == "conversation" && a.rhs.is_empty()
-    }));
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| { a.kind == "is_present" && a.lhs == "conversation" && a.rhs.is_empty() })
+    );
 }
 
 #[test]
@@ -381,12 +481,16 @@ fn setup_counters() {
         .iter()
         .map(|a| a.atom.clone())
         .collect();
-    assert!(setups
-        .iter()
-        .any(|a| a.kind == "set" && a.target == "normal_calls" && a.value == "0"));
-    assert!(setups
-        .iter()
-        .any(|a| a.kind == "inc" && a.target == "normal_calls_ref" && a.value == "1"));
+    assert!(
+        setups
+            .iter()
+            .any(|a| a.kind == "set" && a.target == "normal_calls" && a.value == "0")
+    );
+    assert!(
+        setups
+            .iter()
+            .any(|a| a.kind == "inc" && a.target == "normal_calls_ref" && a.value == "1")
+    );
 }
 
 #[test]
@@ -400,11 +504,13 @@ fn nested_contains() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(!atoms.iter().any(|a| a.kind == "contains"));
-    assert!(atoms
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
         .iter()
-        .any(|a| a.kind == "eq" && a.rhs == "true"));
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(!atoms.iter().any(|a| a.kind == "contains"));
+    assert!(atoms.iter().any(|a| a.kind == "eq" && a.rhs == "true"));
 }
 
 #[test]
@@ -423,11 +529,13 @@ fn nested_contains_with_as_str() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(!atoms.iter().any(|a| a.kind == "contains"));
-    assert!(atoms
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
         .iter()
-        .any(|a| a.kind == "eq" && a.rhs == "true"));
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(!atoms.iter().any(|a| a.kind == "contains"));
+    assert!(atoms.iter().any(|a| a.kind == "eq" && a.rhs == "true"));
 }
 
 #[test]
@@ -456,16 +564,26 @@ fn struct_eq_fields() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms.iter().any(|a| {
-        a.kind == "eq" && a.lhs == "call.summaryid" && a.rhs == "\"suma\""
-    }));
-    assert!(atoms.iter().any(|a| {
-        a.kind == "eq" && a.lhs == "call.tokencap" && a.rhs == "300"
-    }));
-    assert!(atoms.iter().any(|a| {
-        a.kind == "eq" && a.lhs == "call.includemessages" && a.rhs == "true"
-    }));
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| { a.kind == "eq" && a.lhs == "call.summaryid" && a.rhs == "\"suma\"" })
+    );
+    assert!(
+        atoms
+            .iter()
+            .any(|a| { a.kind == "eq" && a.lhs == "call.tokencap" && a.rhs == "300" })
+    );
+    assert!(
+        atoms
+            .iter()
+            .any(|a| { a.kind == "eq" && a.lhs == "call.includemessages" && a.rhs == "true" })
+    );
 }
 
 #[test]
@@ -484,10 +602,16 @@ fn describe_summary_match() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
         .iter()
-        .any(|a| a.kind == "eq" && a.lhs == "result.type" && a.rhs == "\"summary\""));
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| a.kind == "eq" && a.lhs == "result.type" && a.rhs == "\"summary\"")
+    );
 }
 
 #[test]
@@ -506,10 +630,16 @@ fn describe_file_match() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
-    assert!(atoms
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
         .iter()
-        .any(|a| a.kind == "eq" && a.lhs == "result.type" && a.rhs == "\"file\""));
+        .map(|p| p.atom.clone())
+        .collect();
+    assert!(
+        atoms
+            .iter()
+            .any(|a| a.kind == "eq" && a.lhs == "result.type" && a.rhs == "\"file\"")
+    );
 }
 
 #[test]
@@ -526,10 +656,12 @@ fn regex_match() {
     );
 
     assert_eq!(suite.tests.len(), 1);
-    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    let atoms: Vec<_> = suite.tests[0]
+        .predicates
+        .iter()
+        .map(|p| p.atom.clone())
+        .collect();
     assert!(atoms.iter().any(|a| {
-        a.kind == "matches_regex"
-            && a.lhs == "error"
-            && a.rhs == "/authorizationfailed.expired/i"
+        a.kind == "matches_regex" && a.lhs == "error" && a.rhs == "/authorizationfailed.expired/i"
     }));
 }

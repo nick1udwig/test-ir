@@ -5,12 +5,12 @@ mod ir;
 mod plugins;
 
 pub use compare::{
-    compare, CompareInput, ComparePolicy, CompareReport, CompareStatus, DerivedStricterMode,
+    CompareInput, ComparePolicy, CompareReport, CompareStatus, DerivedStricterMode, compare,
 };
 pub use diagnostics::{render_diagnostic, render_report};
-pub use harness::{run_harness_manifest, HarnessCase, HarnessManifest, HarnessRunResult};
+pub use harness::{HarnessCase, HarnessManifest, HarnessRunResult, run_harness_manifest};
 pub use ir::{NormalizedTestCase, Predicate, SetupAction, SourceSpan, SuiteIr};
-pub use plugins::{compile_suite, normalize_name, PluginId};
+pub use plugins::{PluginId, compile_suite, normalize_name};
 
 /// Returns the crate version.
 pub fn version() -> &'static str {

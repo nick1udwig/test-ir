@@ -8,7 +8,7 @@ This repository currently includes:
 2. Rust workspace:
    1. `crates/test-ir-core` (MVP comparator + plugins)
    2. `crates/test-ir-cli` (CLI)
-3. Fixture harness inputs under `fixtures/` for early development.
+3. Fixture harness inputs under `fixtures/` (tiny deterministic cases + harvested real corpus).
 
 ## Quick Sanity Check
 
@@ -37,3 +37,22 @@ Harness coverage:
 1. Stateless arithmetic pass/fail
 2. Stateful counter pass/fail
 3. Both directions for `ground_truth` (`ts-vitest` and `rust-test`)
+
+## Harvested Corpus
+
+`fixtures/harvest/` contains copied tests from:
+
+1. `/root/git/lossless-claw/test`
+2. `/root/git/sieve-lcm/tests`
+
+Refresh the harvest:
+
+```bash
+./scripts/refresh_harvest.sh
+```
+
+Run full harvested compare regression (slow):
+
+```bash
+cargo test -p test-ir-core harvested_full_corpus_compare_passes -- --ignored
+```
