@@ -531,6 +531,9 @@ fn compare_predicates(
         if is_redundant_derived_presence_predicate(d_idx, d_atom, &derived_canonical) {
             continue;
         }
+        if is_redundant_derived_object_field_predicate(d_idx, d_atom, &derived_canonical) {
+            continue;
+        }
         diagnostics.push(Diagnostic {
             severity: derived_extra_severity(policy),
             code: "TI1002".to_string(),
@@ -600,6 +603,39 @@ fn is_redundant_derived_presence_predicate(
 
 fn is_ignorable_presence_scaffold(atom: &PredicateAtom) -> bool {
     atom.kind == "is_present" && (atom.lhs == "conversation" || atom.lhs == "rawmessage")
+}
+
+fn is_redundant_derived_object_field_predicate(
+    idx: usize,
+    atom: &PredicateAtom,
+    derived: &[(PredicateAtom, &crate::ir::Predicate)],
+) -> bool {
+    if !atom.lhs.contains('.') {
+        return false;
+    }
+    let mut cursor = atom.lhs.as_str();
+    while let Some((parent, _)) = cursor.rsplit_once('.') {
+        let has_root_exact_object_eq = derived.iter().enumerate().any(|(other_idx, (other, _))| {
+            other_idx != idx
+                && other.kind == "eq"
+                && other.lhs == parent
+                && rhs_looks_like_object_literal(&other.rhs)
+        });
+        if has_root_exact_object_eq {
+            return true;
+        }
+        cursor = parent;
+    }
+    false
+}
+
+fn rhs_looks_like_object_literal(rhs: &str) -> bool {
+    let trimmed = rhs.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        return true;
+    }
+    let re_named = Regex::new(r"^[a-z0-9_]+\{.*\}$").expect("regex");
+    re_named.is_match(trimmed)
 }
 
 fn is_stricter_predicate(ground: &PredicateAtom, derived: &PredicateAtom) -> bool {
@@ -2589,6 +2625,7 @@ mod tests {
         expand_object_literal_eq_predicate,
         is_ignorable_counter_setup,
         is_ignorable_presence_scaffold,
+        is_redundant_derived_object_field_predicate,
         is_redundant_derived_presence_predicate, is_redundant_ground_presence_predicate,
         is_stricter_predicate, normalize_predicate_expr,
         is_tautological_predicate,
@@ -2910,6 +2947,46 @@ mod tests {
             rhs: String::new(),
         };
         assert!(!is_ignorable_presence_scaffold(&non_scaffold));
+    }
+
+    #[test]
+    fn redundant_derived_object_field_predicate_is_detected_from_root_object_eq() {
+        let derived_predicates = [
+            pred(PredicateAtom {
+                kind: "eq".to_string(),
+                lhs: "grepcalls[0]".to_string(),
+                rhs: "grepinput{query:\"q\",since:none,}".to_string(),
+            }),
+            pred(PredicateAtom {
+                kind: "is_absent".to_string(),
+                lhs: "grepcalls[0].since".to_string(),
+                rhs: String::new(),
+            }),
+        ];
+        let atoms = vec![
+            (derived_predicates[0].atom.clone(), &derived_predicates[0]),
+            (derived_predicates[1].atom.clone(), &derived_predicates[1]),
+        ];
+        assert!(is_redundant_derived_object_field_predicate(
+            1,
+            &atoms[1].0,
+            &atoms
+        ));
+    }
+
+    #[test]
+    fn derived_object_field_predicate_not_redundant_without_root_object_eq() {
+        let derived_predicates = [pred(PredicateAtom {
+            kind: "is_absent".to_string(),
+            lhs: "grepcalls[0].since".to_string(),
+            rhs: String::new(),
+        })];
+        let atoms = vec![(derived_predicates[0].atom.clone(), &derived_predicates[0])];
+        assert!(!is_redundant_derived_object_field_predicate(
+            0,
+            &atoms[0].0,
+            &atoms
+        ));
     }
 
     #[test]
