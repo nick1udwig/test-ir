@@ -372,6 +372,14 @@ fn is_stricter_predicate(ground: &PredicateAtom, derived: &PredicateAtom) -> boo
     if ground.lhs != derived.lhs {
         return false;
     }
+    if ground.kind == "is_present"
+        && derived.kind == "eq"
+        && !derived.rhs.is_empty()
+        && !is_absent_literal(&derived.rhs)
+    {
+        return true;
+    }
+
     let g_num = ground.rhs.parse::<i64>().ok();
     let d_num = derived.rhs.parse::<i64>().ok();
     match (ground.kind.as_str(), derived.kind.as_str(), g_num, d_num) {
@@ -420,6 +428,16 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
         atom.rhs.clear();
     } else if atom.kind == "neq" && is_absent_literal(&atom.rhs) {
         atom.kind = "is_present".to_string();
+        atom.rhs.clear();
+    } else if atom.kind == "eq"
+        && (atom.rhs.starts_with("expectany(") || atom.rhs.starts_with("expect.any("))
+    {
+        atom.kind = "is_present".to_string();
+        atom.rhs.clear();
+    } else if atom.kind == "neq"
+        && (atom.rhs.starts_with("expectany(") || atom.rhs.starts_with("expect.any("))
+    {
+        atom.kind = "is_absent".to_string();
         atom.rhs.clear();
     }
 
@@ -560,6 +578,8 @@ fn normalize_predicate_expr(input: &str) -> String {
         "messages" => "result.messages".to_string(),
         "status" => "result.status".to_string(),
         "re" => "result.re".to_string(),
+        "callcount" => "callgatewaymockcalls.len()".to_string(),
+        "callgatewaycount" => "callgatewaymockcalls.len()".to_string(),
         _ => s,
     };
     let re_enum_action = Regex::new(r"^lcm[a-z0-9]*action([a-z0-9]+)$").expect("regex");
@@ -821,7 +841,7 @@ fn bigrams(s: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonicalize_predicate_atom, normalize_predicate_expr};
+    use super::{canonicalize_predicate_atom, is_stricter_predicate, normalize_predicate_expr};
     use crate::ir::PredicateAtom;
 
     #[test]
@@ -903,6 +923,46 @@ mod tests {
         assert_eq!(
             normalize_predicate_expr("completecalls().len()"),
             "completecalls.len()"
+        );
+    }
+
+    #[test]
+    fn canonicalize_expect_any_equality_to_presence() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "spycalls[0].args[0]".to_string(),
+            rhs: "expect.any(number)".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "is_present");
+        assert_eq!(canonical.lhs, "spycalls[0].args[0]");
+        assert!(canonical.rhs.is_empty());
+    }
+
+    #[test]
+    fn stricter_presence_eq_literal_is_detected() {
+        let ground = PredicateAtom {
+            kind: "is_present".to_string(),
+            lhs: "value".to_string(),
+            rhs: String::new(),
+        };
+        let derived = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "value".to_string(),
+            rhs: "42".to_string(),
+        };
+        assert!(is_stricter_predicate(&ground, &derived));
+    }
+
+    #[test]
+    fn normalize_expr_maps_gateway_count_aliases() {
+        assert_eq!(
+            normalize_predicate_expr("callGatewayCount"),
+            "callgatewaymockcalls.len()"
+        );
+        assert_eq!(
+            normalize_predicate_expr("callCount"),
+            "callgatewaymockcalls.len()"
         );
     }
 }
