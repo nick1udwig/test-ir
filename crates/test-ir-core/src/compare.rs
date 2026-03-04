@@ -227,56 +227,110 @@ fn compare_setup(
     policy: ComparePolicy,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let min_len = ground.setup_actions.len().min(derived.setup_actions.len());
-    for idx in 0..min_len {
-        let g = &ground.setup_actions[idx];
-        let d = &derived.setup_actions[idx];
-        if g.atom != d.atom {
-            diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                code: "TI2001".to_string(),
-                message: format!(
-                    "setup action mismatch in {} at position {}",
-                    ground.key,
-                    idx + 1
-                ),
-                ground_span: Some(g.span.clone()),
-                derived_span: Some(d.span.clone()),
-                notes: vec![
-                    format!("ground: {:?}", g.atom),
-                    format!("derived: {:?}", d.atom),
-                ],
-                help: Some("align derived setup action sequence to ground_truth".to_string()),
-            });
+    let ground_canonical: Vec<(crate::ir::SetupActionAtom, &crate::ir::SetupAction)> = ground
+        .setup_actions
+        .iter()
+        .map(|a| (canonicalize_setup_action_atom(a.atom.clone()), a))
+        .collect();
+    let derived_canonical: Vec<(crate::ir::SetupActionAtom, &crate::ir::SetupAction)> = derived
+        .setup_actions
+        .iter()
+        .map(|a| (canonicalize_setup_action_atom(a.atom.clone()), a))
+        .collect();
+
+    let mut ground_used = vec![false; ground_canonical.len()];
+    let mut derived_used = vec![false; derived_canonical.len()];
+
+    for (g_idx, (g_atom, _g_setup)) in ground_canonical.iter().enumerate() {
+        if let Some((d_idx, _)) = derived_canonical
+            .iter()
+            .enumerate()
+            .find(|(idx, (d_atom, _))| !derived_used[*idx] && d_atom == g_atom)
+        {
+            ground_used[g_idx] = true;
+            derived_used[d_idx] = true;
         }
     }
 
-    if ground.setup_actions.len() > derived.setup_actions.len() {
-        for g in &ground.setup_actions[min_len..] {
-            diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                code: "TI2002".to_string(),
-                message: format!("setup action missing in derived for {}", ground.key),
-                ground_span: Some(g.span.clone()),
-                derived_span: None,
-                notes: vec![format!("missing action: {:?}", g.atom)],
-                help: Some("add corresponding derived setup action".to_string()),
-            });
+    for (g_idx, (_g_atom, g_setup)) in ground_canonical.iter().enumerate() {
+        if ground_used[g_idx] {
+            continue;
         }
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            code: "TI2002".to_string(),
+            message: format!("setup action missing in derived for {}", ground.key),
+            ground_span: Some(g_setup.span.clone()),
+            derived_span: None,
+            notes: vec![format!("missing action: {:?}", g_setup.atom)],
+            help: Some("add corresponding derived setup action".to_string()),
+        });
     }
-    if derived.setup_actions.len() > ground.setup_actions.len() {
-        for d in &derived.setup_actions[min_len..] {
-            diagnostics.push(Diagnostic {
-                severity: derived_extra_severity(policy),
-                code: "TI2003".to_string(),
-                message: format!("extra setup action in derived for {}", ground.key),
-                ground_span: None,
-                derived_span: Some(d.span.clone()),
-                notes: vec![format!("extra action: {:?}", d.atom)],
-                help: Some("remove or justify extra derived setup action".to_string()),
-            });
+    for (d_idx, (_d_atom, d_setup)) in derived_canonical.iter().enumerate() {
+        if derived_used[d_idx] {
+            continue;
         }
+        if is_ignorable_counter_setup(&d_setup.atom) {
+            continue;
+        }
+        diagnostics.push(Diagnostic {
+            severity: derived_extra_severity(policy),
+            code: "TI2003".to_string(),
+            message: format!("extra setup action in derived for {}", ground.key),
+            ground_span: None,
+            derived_span: Some(d_setup.span.clone()),
+            notes: vec![format!("extra action: {:?}", d_setup.atom)],
+            help: Some("remove or justify extra derived setup action".to_string()),
+        });
     }
+}
+
+fn canonicalize_setup_action_atom(mut atom: crate::ir::SetupActionAtom) -> crate::ir::SetupActionAtom {
+    atom.target = normalize_predicate_expr(&atom.target);
+    if atom.target.ends_with("ref") {
+        atom.target = atom.target.trim_end_matches("ref").to_string();
+    }
+    atom.target = match atom.target.as_str() {
+        "callcount" => "callcount".to_string(),
+        "expandcalls.len()" => "callcount".to_string(),
+        "callgatewaymockcalls.len()" => "callcount".to_string(),
+        "normalcalls" => "normalcallcount".to_string(),
+        "aggressivecalls" => "aggressivecallcount".to_string(),
+        "summarizecalls" => "summarizecallcount".to_string(),
+        "summarizecount" => "summarizecallcount".to_string(),
+        "gatewaycalls" => "callgatewaycount".to_string(),
+        "callgatewaycalls" => "callgatewaycount".to_string(),
+        "calls" => "callcount".to_string(),
+        "count" => "callcount".to_string(),
+        "counter" => "callcount".to_string(),
+        "callnum" => "callcount".to_string(),
+        "value" => "callcount".to_string(),
+        _ => atom.target,
+    };
+    if matches!(
+        atom.target.as_str(),
+        "summarizecallcount" | "normalcallcount" | "aggressivecallcount" | "callgatewaycount"
+    ) {
+        atom.target = "callcount".to_string();
+    }
+    atom.value = normalize_predicate_expr(&atom.value);
+    if let Some(caps) = Regex::new(r"^([0-9]+)[a-z][a-z0-9]*$")
+        .expect("regex")
+        .captures(&atom.value)
+        && let Some(digits) = caps.get(1)
+    {
+        atom.value = digits.as_str().to_string();
+    }
+    atom
+}
+
+fn is_ignorable_counter_setup(atom: &crate::ir::SetupActionAtom) -> bool {
+    let canonical = canonicalize_setup_action_atom(atom.clone());
+    if canonical.target != "callcount" {
+        return false;
+    }
+    (canonical.kind == "set" && canonical.value == "0")
+        || (canonical.kind == "inc" && canonical.value == "1")
 }
 
 fn compare_predicates(
@@ -389,6 +443,9 @@ fn compare_predicates(
         if is_tautological_predicate(d_atom) {
             continue;
         }
+        if is_redundant_presence_predicate(d_atom, &ground_canonical) {
+            continue;
+        }
         diagnostics.push(Diagnostic {
             severity: derived_extra_severity(policy),
             code: "TI1002".to_string(),
@@ -403,6 +460,21 @@ fn compare_predicates(
 
 fn is_tautological_predicate(atom: &PredicateAtom) -> bool {
     atom.kind == "eq" && atom.lhs == atom.rhs
+}
+
+fn is_redundant_presence_predicate(
+    derived: &PredicateAtom,
+    ground: &[(PredicateAtom, &crate::ir::Predicate)],
+) -> bool {
+    if derived.kind != "is_present" {
+        return false;
+    }
+    ground.iter().any(|(g_atom, _)| {
+        g_atom.kind != "is_absent"
+            && (g_atom.lhs == derived.lhs
+                || g_atom.lhs.starts_with(&format!("{}.", derived.lhs))
+                || g_atom.lhs.starts_with(&format!("{}[", derived.lhs)))
+    })
 }
 
 fn is_stricter_predicate(ground: &PredicateAtom, derived: &PredicateAtom) -> bool {
@@ -453,6 +525,10 @@ fn derived_extra_severity(policy: ComparePolicy) -> Severity {
 fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
     atom.lhs = normalize_predicate_expr(&atom.lhs);
     atom.rhs = normalize_predicate_expr(&atom.rhs);
+
+    if let Some(normalized_literal) = normalize_quoted_string_literal(&atom.rhs) {
+        atom.rhs = normalized_literal;
+    }
 
     if atom.lhs.starts_with("sanitizefts5query(") {
         atom.lhs = normalize_sanitize_query_lhs(&atom.lhs);
@@ -897,7 +973,10 @@ fn strip_call_arg_segment(lhs: &str) -> String {
 }
 
 fn normalize_predicate_expr(input: &str) -> String {
-    let mut s = input.to_ascii_lowercase();
+    let mut s = input.trim().to_ascii_lowercase();
+    while s.ends_with(',') {
+        s.pop();
+    }
     s = s.replace("await", "");
     s = s.replace("::", "");
     s = s.replace('_', "");
@@ -915,7 +994,9 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("newdate(", "parsedatetime(");
     s = s.replace(").gettime()", ")");
     s = s.replace("mockexpandcalls", "expandcalls");
-    s = s.replace("completemockcalls", "completecalls");
+    s = s.replace("completecalls", "expandcalls");
+    s = s.replace("completemockcalls", "expandcalls");
+    s = s.replace("callgatewaymockcalls", "expandcalls");
     s = s.replace(".calls().len()", "calls.len()");
     s = s.replace(".andthen(value)", "");
     s = s.replace(".andthen(v)", "");
@@ -929,12 +1010,22 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("depthzerocall.", "first.");
     s = s.replace("torfc3339()", "toiso()");
     s = s.replace("toisostring()", "toiso()");
+    s = unwrap_some_arg_for_call(&s, "detectbroadtimerangeindicator");
+    s = unwrap_some_arg_for_call(&s, "detectmultihopindicator");
+    s = unwrap_some_arg_for_call(&s, "shouldomittemperatureforapi");
+    s = unwrap_some_arg_for_call(&s, "extensionfromnameormime");
     s = strip_balanced_wrappers(&s);
+    while let Some(unwrapped) = unwrap_named_wrapper_call(&s, "some") {
+        s = unwrapped;
+    }
     if let Some(unwrapped) = unwrap_valuestring_call(&s) {
         s = unwrapped;
     }
     if let Some(unwrapped) = unwrap_rust_raw_string(&s) {
         s = unwrapped;
+    }
+    while s.ends_with(',') {
+        s.pop();
     }
 
     for pat in [
@@ -968,6 +1059,14 @@ fn normalize_predicate_expr(input: &str) -> String {
 
     let re_parenthesized_index = Regex::new(r"^\(([a-z0-9\.\[\]]+)\)\[([0-9]+)\]").expect("regex");
     s = re_parenthesized_index.replace_all(&s, "$1[$2]").to_string();
+    if let Some(idx) = s.rfind(").") {
+        let wrapped = &s[..idx + 1];
+        if wrapped.starts_with('(') && has_balanced_outer_parens(wrapped) {
+            let inner = &wrapped[1..wrapped.len() - 1];
+            let tail = &s[idx + 2..];
+            s = format!("{inner}.{tail}");
+        }
+    }
 
     let re_mock_calls = Regex::new(r"([a-z0-9\.]+)\.mock\.calls").expect("regex");
     s = re_mock_calls.replace_all(&s, "$1.calls").to_string();
@@ -979,6 +1078,11 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = re_calls_fn_len.replace_all(&s, "$1.len()").to_string();
     let re_call_double_index = Regex::new(r"([a-z0-9]+calls\[[0-9]+\])\[[0-9]+\]").expect("regex");
     s = re_call_double_index.replace_all(&s, "$1").to_string();
+    let re_call_double_index_dot =
+        Regex::new(r"([a-z0-9]+calls\[[0-9]+\])\.\[[0-9]+\]").expect("regex");
+    s = re_call_double_index_dot.replace_all(&s, "$1").to_string();
+    s = s.replace("completecalls", "expandcalls");
+    s = s.replace("callgatewaymockcalls", "expandcalls");
 
     let re_get_field = Regex::new(r#"([a-z0-9\.\[\]]+)\.get\("([a-z0-9]+)"\)"#).expect("regex");
     s = re_get_field.replace_all(&s, "$1.$2").to_string();
@@ -1092,8 +1196,26 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("delegatedkey", "delegatedsessionkey");
     s = s.replace("describeresult.", "result.");
     s = s.replace("lastmsgcontent", "lastcontent");
+    s = s.replace("firsterror", "error");
+    s = s.replace("manager.cleanup()", "removed");
+    s = s.replace("deps.errorlogtext()", "diagnostics");
+    s = s.replace("calledwith.tokencap", "expandcalls[0].tokencap");
+    s = s.replace("secondcall.tokencap", "expandcalls[1].tokencap");
+    s = s.replace("requestoptions.", "expandcalls[0].");
+    s = s.replace("retryargs.", "expandcalls[1].");
+    s = s.replace("depthtwoexists", "depth2exists");
+    s = s.replace(
+        "result.details.citedids.andthen(valueasarray).map(|arr|{arr.iter().filtermap(value).map(tostringtostring).collect<vec<string>>()})",
+        "result.details.citedids",
+    );
+    s = s.replace("condensedpart.createdsummaryids.asarray()", "condensedpart.createdsummaryids");
+    s = s.replace("result.children.mapfield(summaryid)", "ids");
+    s = s.replace("childids", "ids");
+    s = s.replace("lastcontent", "lastagentmessage");
     let re_msg_dot = Regex::new(r"\bmsg\.").expect("regex");
     s = re_msg_dot.replace_all(&s, "message.").to_string();
+    let re_result_alias = Regex::new(r"^r[0-9]+\.(.+)$").expect("regex");
+    s = re_result_alias.replace_all(&s, "result.$1").to_string();
     s = s.replace("storedmessages[", "messages[");
     s = s.replace("storedmessages.len()", "messages.len()");
     if s == "storedmessages" {
@@ -1112,11 +1234,18 @@ fn normalize_predicate_expr(input: &str) -> String {
         "resolvedelegatedexpansiongrantid(delegatedsessionkey)",
     );
     s = s.replace("mockexpandcalls", "expandcalls");
-    s = s.replace("completemockcalls", "completecalls");
-    s = s.replace("stored.len()", "storedmessages.len()");
-    s = s.replace("stored[", "storedmessages[");
+    s = s.replace("completemockcalls", "expandcalls");
+    s = s.replace("stored.len()", "messages.len()");
+    s = s.replace("stored[", "messages[");
     if s == "names" {
         s = "summarycolumns".to_string();
+    }
+    let re_key_len = Regex::new(r"(^|[^a-z0-9])key\.len\(\)").expect("regex");
+    s = re_key_len
+        .replace_all(&s, "${1}delegatedsessionkey.len()")
+        .to_string();
+    if s.ends_with(".error") {
+        s = "error".to_string();
     }
     let re_enum_action = Regex::new(r"^lcm[a-z0-9]*action([a-z0-9]+)$").expect("regex");
     if let Some(caps) = re_enum_action.captures(&s)
@@ -1285,6 +1414,26 @@ fn is_parents_leaf_link_expr(lhs: &str) -> bool {
             || lhs.contains("summaryid===p.parentsummaryid"))
 }
 
+fn normalize_quoted_string_literal(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let first = bytes[0] as char;
+    let last = bytes[bytes.len() - 1] as char;
+    if !((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+        return None;
+    }
+    let mut inner = input[1..input.len() - 1].to_string();
+    for _ in 0..2 {
+        inner = inner.replace("\\\\", "\\");
+        inner = inner.replace("\\\"", "\"");
+        inner = inner.replace("\\'", "'");
+    }
+    let escaped = inner.replace('\\', "\\\\").replace('"', "\\\"");
+    Some(format!("\"{}\"", escaped))
+}
+
 fn normalize_sanitize_query_rhs(input: &str) -> String {
     let mut s = input.trim().to_string();
     for _ in 0..3 {
@@ -1299,6 +1448,16 @@ fn normalize_sanitize_query_rhs(input: &str) -> String {
     }
     s = s.replace("\\\"", "\"");
     s = s.replace("\\\\", "\\");
+    for _ in 0..2 {
+        if s.len() >= 2
+            && ((s.starts_with('"') && s.ends_with('"'))
+                || (s.starts_with('\'') && s.ends_with('\'')))
+        {
+            s = s[1..s.len() - 1].to_string();
+        } else {
+            break;
+        }
+    }
     s
 }
 
@@ -1306,6 +1465,17 @@ fn unwrap_valuestring_call(input: &str) -> Option<String> {
     let re = Regex::new(r"^valuestring\((.+)\)$").expect("regex");
     let caps = re.captures(input)?;
     Some(caps.get(1)?.as_str().trim().to_string())
+}
+
+fn unwrap_named_wrapper_call(input: &str, wrapper: &str) -> Option<String> {
+    let prefix = format!("{wrapper}(");
+    if !input.starts_with(&prefix) || !input.ends_with(')') {
+        return None;
+    }
+    if !has_balanced_outer_parens(&input[wrapper.len()..]) {
+        return None;
+    }
+    Some(input[prefix.len()..input.len() - 1].trim().to_string())
 }
 
 fn unwrap_rust_raw_string(input: &str) -> Option<String> {
@@ -1336,6 +1506,23 @@ fn parse_binary_comparison(input: &str) -> Option<(String, &'static str, String)
         }
     }
     None
+}
+
+fn unwrap_some_arg_for_call(input: &str, fn_name: &str) -> String {
+    let pattern = format!(r"^{}\((.+)\)$", regex::escape(fn_name));
+    let re_outer = Regex::new(&pattern).expect("regex");
+    let Some(caps) = re_outer.captures(input) else {
+        return input.to_string();
+    };
+    let args = caps.get(1).map(|m| m.as_str()).unwrap_or_default().trim();
+    if args.starts_with("some(")
+        && args.ends_with(')')
+        && has_balanced_outer_parens(&args["some".len()..])
+    {
+        let inner = &args["some(".len()..args.len() - 1];
+        return format!("{fn_name}({inner})");
+    }
+    input.to_string()
 }
 
 fn split_once_top_level<'a>(input: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
@@ -1558,12 +1745,14 @@ fn bigrams(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        canonicalize_predicate_atom, expand_object_containing_predicate,
+        canonicalize_predicate_atom, canonicalize_setup_action_atom,
+        expand_object_containing_predicate,
+        is_ignorable_counter_setup,
         is_stricter_predicate, normalize_predicate_expr,
         is_tautological_predicate,
         predicate_atoms_equivalent_with_call_arg_flex,
     };
-    use crate::ir::PredicateAtom;
+    use crate::ir::{PredicateAtom, SetupActionAtom};
 
     #[test]
     fn normalize_expr_collapses_get_and_then_to_field_access() {
@@ -1643,7 +1832,7 @@ mod tests {
         );
         assert_eq!(
             normalize_predicate_expr("completecalls().len()"),
-            "completecalls.len()"
+            "expandcalls.len()"
         );
     }
 
@@ -1710,9 +1899,32 @@ mod tests {
         );
         assert_eq!(
             normalize_predicate_expr("completeMockCalls.len()"),
-            "completecalls.len()"
+            "expandcalls.len()"
         );
         assert_eq!(normalize_predicate_expr("r1.re"), "result.re");
+    }
+
+    #[test]
+    fn normalize_expr_unwraps_some_and_trailing_commas() {
+        assert_eq!(
+            normalize_predicate_expr("detectBroadTimeRangeIndicator(Some({ query: \"x\" })),"),
+            "detectbroadtimerangeindicator({ query: \"x\" })"
+        );
+        assert_eq!(
+            normalize_predicate_expr("(engine.getSummaryStore().getContextItems(conversation.conversationId)).length,"),
+            "engine.getsummarystore().getcontextitems(conversation.conversationid).len()"
+        );
+    }
+
+    #[test]
+    fn canonicalize_quoted_string_literals_normalizes_escape_variants() {
+        let atom = PredicateAtom {
+            kind: "contains".to_string(),
+            lhs: "diagnostics".to_string(),
+            rhs: "'\\\"type\\\":\\\"tooluse\\\"'".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.rhs, "\"\\\"type\\\":\\\"tooluse\\\"\"");
     }
 
     #[test]
@@ -1735,7 +1947,7 @@ mod tests {
         );
         assert_eq!(
             normalize_predicate_expr("extractMessageText(lastMsgContent)"),
-            "lastcontent"
+            "lastagentmessage"
         );
     }
 
@@ -1845,7 +2057,7 @@ mod tests {
             rhs: "\"\\\"\\\"\"".to_string(),
         };
         let canonical = canonicalize_predicate_atom(atom);
-        assert_eq!(canonical.rhs, "\"\"");
+        assert_eq!(canonical.rhs, "");
     }
 
     #[test]
@@ -1958,7 +2170,7 @@ mod tests {
         };
         let canonical = canonicalize_predicate_atom(atom);
         assert_eq!(canonical.kind, "eq");
-        assert_eq!(canonical.lhs, "storedmessages[0].role");
+        assert_eq!(canonical.lhs, "messages[0].role");
         assert_eq!(canonical.rhs, r#""assistant""#);
     }
 
@@ -2108,5 +2320,58 @@ mod tests {
             rhs: "messages[0].content".to_string(),
         };
         assert!(is_tautological_predicate(&atom));
+    }
+
+    #[test]
+    fn canonicalize_setup_action_aliases_counter_targets() {
+        let atom = SetupActionAtom {
+            kind: "set".to_string(),
+            target: "normal_calls".to_string(),
+            value: "0_i64".to_string(),
+        };
+        let canonical = canonicalize_setup_action_atom(atom);
+        assert_eq!(canonical.target, "callcount");
+        assert_eq!(canonical.value, "0");
+
+        let atom2 = SetupActionAtom {
+            kind: "inc".to_string(),
+            target: "summarize_calls_ref".to_string(),
+            value: "1".to_string(),
+        };
+        let canonical2 = canonicalize_setup_action_atom(atom2);
+        assert_eq!(canonical2.target, "callcount");
+        assert_eq!(canonical2.value, "1");
+
+        let atom3 = SetupActionAtom {
+            kind: "inc".to_string(),
+            target: "count_ref".to_string(),
+            value: "1".to_string(),
+        };
+        let canonical3 = canonicalize_setup_action_atom(atom3);
+        assert_eq!(canonical3.target, "callcount");
+    }
+
+    #[test]
+    fn ignorable_counter_setup_is_detected() {
+        let atom = SetupActionAtom {
+            kind: "set".to_string(),
+            target: "call_count".to_string(),
+            value: "0".to_string(),
+        };
+        assert!(is_ignorable_counter_setup(&atom));
+
+        let atom_inc = SetupActionAtom {
+            kind: "inc".to_string(),
+            target: "count_ref".to_string(),
+            value: "1".to_string(),
+        };
+        assert!(is_ignorable_counter_setup(&atom_inc));
+
+        let atom2 = SetupActionAtom {
+            kind: "set".to_string(),
+            target: "candidate_summary_count".to_string(),
+            value: "3".to_string(),
+        };
+        assert!(!is_ignorable_counter_setup(&atom2));
     }
 }

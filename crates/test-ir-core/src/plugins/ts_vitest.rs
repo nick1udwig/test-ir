@@ -123,6 +123,11 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
     let re_inc_var =
         Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+=\s*([0-9]+)\s*;")
             .expect("valid regex");
+    let re_inc_obj_post =
+        Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\.value\s*\+\+\s*;")
+            .expect("valid regex");
+    let re_inc_var_post = Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\+\s*;")
+        .expect("valid regex");
 
     for cap in re_set_obj.captures_iter(body) {
         let Some(m) = cap.get(0) else { continue };
@@ -164,6 +169,28 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
                 kind: "inc".to_string(),
                 target: cap[1].to_string(),
                 value: cap[2].to_string(),
+            },
+            span: span_from_offset(file, src, body_offset + m.start()),
+        });
+    }
+    for cap in re_inc_obj_post.captures_iter(body) {
+        let Some(m) = cap.get(0) else { continue };
+        out.push(SetupAction {
+            atom: SetupActionAtom {
+                kind: "inc".to_string(),
+                target: format!("{}.value", &cap[1]),
+                value: "1".to_string(),
+            },
+            span: span_from_offset(file, src, body_offset + m.start()),
+        });
+    }
+    for cap in re_inc_var_post.captures_iter(body) {
+        let Some(m) = cap.get(0) else { continue };
+        out.push(SetupAction {
+            atom: SetupActionAtom {
+                kind: "inc".to_string(),
+                target: cap[1].to_string(),
+                value: "1".to_string(),
             },
             span: span_from_offset(file, src, body_offset + m.start()),
         });

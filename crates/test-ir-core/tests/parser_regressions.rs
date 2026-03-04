@@ -129,6 +129,31 @@ it("object containing lower", () => {
 }
 
 #[test]
+fn ts_setup_actions_parse_postfix_increments() {
+    let suite = compile_ts(
+        r#"import { it } from "vitest";
+it("setup ++", () => {
+  let callCount = 0;
+  callCount++;
+});
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let setups: Vec<_> = suite.tests[0]
+        .setup_actions
+        .iter()
+        .map(|a| a.atom.clone())
+        .collect();
+    assert!(setups
+        .iter()
+        .any(|a| a.kind == "set" && a.target == "callCount" && a.value == "0"));
+    assert!(setups
+        .iter()
+        .any(|a| a.kind == "inc" && a.target == "callCount" && a.value == "1"));
+}
+
+#[test]
 fn rust_assert_ne_macro_is_parsed() {
     let suite = compile_rust(
         r#"#[test]
@@ -200,6 +225,35 @@ fn infers_presence() {
     assert!(atoms.iter().any(|a| {
         a.kind == "is_present" && a.lhs == "conversation" && a.rhs.is_empty()
     }));
+}
+
+#[test]
+fn rust_setup_actions_parse_wrapped_counters_and_ref_increments() {
+    let suite = compile_rust(
+        r#"use std::sync::Arc;
+use parking_lot::Mutex;
+
+#[test]
+fn setup_counters() {
+    let normal_calls = Arc::new(Mutex::new(0_i64));
+    let normal_calls_ref = normal_calls.clone();
+    *normal_calls_ref.lock() += 1;
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let setups: Vec<_> = suite.tests[0]
+        .setup_actions
+        .iter()
+        .map(|a| a.atom.clone())
+        .collect();
+    assert!(setups
+        .iter()
+        .any(|a| a.kind == "set" && a.target == "normal_calls" && a.value == "0"));
+    assert!(setups
+        .iter()
+        .any(|a| a.kind == "inc" && a.target == "normal_calls_ref" && a.value == "1"));
 }
 
 #[test]

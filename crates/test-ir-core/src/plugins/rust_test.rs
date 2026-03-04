@@ -107,12 +107,33 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
     let mut out = Vec::new();
 
     let re_set =
-        Regex::new(r"(?m)^\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([0-9]+)\s*;")
+        Regex::new(
+            r"(?m)^\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([0-9]+)(?:_[A-Za-z0-9]+)?\s*;",
+        )
             .expect("valid regex");
+    let re_set_wrapped = Regex::new(
+        r"(?m)^\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;\n]*new\(\s*([0-9]+)(?:_[A-Za-z0-9]+)?\s*\)\s*[^;\n]*;",
+    )
+    .expect("valid regex");
     let re_inc =
         Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+=\s*([0-9]+)\s*;").expect("regex");
+    let re_inc_wrapped = Regex::new(
+        r"(?m)^\s*\*?([A-Za-z_][A-Za-z0-9_]*)[^;\n]*\+=\s*([0-9]+)\s*;",
+    )
+    .expect("regex");
 
     for cap in re_set.captures_iter(body) {
+        let Some(m) = cap.get(0) else { continue };
+        out.push(SetupAction {
+            atom: SetupActionAtom {
+                kind: "set".to_string(),
+                target: cap[1].to_string(),
+                value: cap[2].to_string(),
+            },
+            span: span_from_offset(file, src, body_offset + m.start()),
+        });
+    }
+    for cap in re_set_wrapped.captures_iter(body) {
         let Some(m) = cap.get(0) else { continue };
         out.push(SetupAction {
             atom: SetupActionAtom {
@@ -134,8 +155,20 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
             span: span_from_offset(file, src, body_offset + m.start()),
         });
     }
+    for cap in re_inc_wrapped.captures_iter(body) {
+        let Some(m) = cap.get(0) else { continue };
+        out.push(SetupAction {
+            atom: SetupActionAtom {
+                kind: "inc".to_string(),
+                target: cap[1].to_string(),
+                value: cap[2].to_string(),
+            },
+            span: span_from_offset(file, src, body_offset + m.start()),
+        });
+    }
 
     out.sort_by_key(|a| (a.span.line, a.span.col));
+    out.dedup_by(|a, b| a.atom == b.atom && a.span.line == b.span.line && a.span.col == b.span.col);
     out
 }
 
