@@ -92,10 +92,12 @@ fn derived_stricter_predicate_respects_policy_mode() {
 
     fs::write(
         ground_root.join("test/strictness.test.ts"),
-        r#"import { describe, expect, it } from "vitest";
+        r#"import { describe, expect, it, vi } from "vitest";
 describe("strict", () => {
   it("predicate strictness", () => {
-    expect([1, 2, 3].length).toBeGreaterThanOrEqual(1);
+    const fnx = vi.fn();
+    fnx(1);
+    expect(fnx).toHaveBeenCalled();
   });
 });
 "#,
@@ -104,10 +106,12 @@ describe("strict", () => {
 
     fs::write(
         derived_root.join("test/strictness.test.ts"),
-        r#"import { describe, expect, it } from "vitest";
+        r#"import { describe, expect, it, vi } from "vitest";
 describe("strict", () => {
   it("predicate strictness", () => {
-    expect([1, 2, 3].length).toBe(1);
+    const fnx = vi.fn();
+    fnx(1);
+    expect(fnx).toHaveBeenCalledTimes(1);
   });
 });
 "#,

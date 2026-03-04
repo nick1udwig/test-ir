@@ -145,9 +145,38 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
     out.extend(parse_assert_eq_predicates(file, src, body, body_offset));
     out.extend(parse_assert_ne_predicates(file, src, body, body_offset));
     out.extend(parse_assert_predicates(file, src, body, body_offset));
+    infer_presence_from_field_assertions(&mut out);
 
     out.sort_by_key(|p| (p.span.line, p.span.col));
     out
+}
+
+fn infer_presence_from_field_assertions(predicates: &mut Vec<Predicate>) {
+    if predicates
+        .iter()
+        .any(|p| p.atom.kind == "is_present" && p.atom.lhs == "conversation")
+    {
+        return;
+    }
+
+    let source_span = predicates
+        .iter()
+        .find(|p| {
+            let lhs = p.atom.lhs.as_str();
+            lhs.contains("conversation.") || lhs.contains("conversation[")
+        })
+        .map(|p| p.span.clone());
+
+    if let Some(span) = source_span {
+        predicates.push(Predicate {
+            atom: PredicateAtom {
+                kind: "is_present".to_string(),
+                lhs: "conversation".to_string(),
+                rhs: String::new(),
+            },
+            span,
+        });
+    }
 }
 
 fn parse_let_presence_predicates(
@@ -192,8 +221,7 @@ fn parse_let_presence_predicates(
 
 fn should_emit_presence_for_binding(name: &str, rhs: &str) -> bool {
     let n = normalize_expr(name);
-    if n == "conversation"
-        || n == "leafsummary"
+    if n == "leafsummary"
         || n == "storedfile"
         || n == "fileidmatch"
         || n == "describeresult"
@@ -203,7 +231,9 @@ fn should_emit_presence_for_binding(name: &str, rhs: &str) -> bool {
     {
         return true;
     }
-    n == "conversation" && rhs.contains("get_conversation_by_session_id")
+    n == "conversation"
+        && (rhs.contains("get_conversation_by_session_id")
+            || rhs.contains("get_or_create_conversation"))
 }
 
 fn parse_assert_ne_predicates(
@@ -262,18 +292,178 @@ fn parse_assert_eq_predicates(
         };
         let args = &body[open + 1..close];
         if let Some((lhs, rhs)) = split_top_level_comma(args) {
+            let lhs_norm = normalize_expr(lhs);
+            let rhs_first = first_macro_arg(rhs);
+            let rhs_norm = normalize_expr(rhs_first);
             out.push(Predicate {
                 atom: PredicateAtom {
                     kind: "eq".to_string(),
-                    lhs: normalize_expr(lhs),
-                    rhs: normalize_expr(first_macro_arg(rhs)),
+                    lhs: lhs_norm.clone(),
+                    rhs: rhs_norm.clone(),
                 },
                 span: span_from_offset(file, src, body_offset + start),
             });
+
+            if let Some(fields) = parse_struct_literal_fields(rhs_first) {
+                for (field, value) in fields {
+                    out.push(Predicate {
+                        atom: PredicateAtom {
+                            kind: "eq".to_string(),
+                            lhs: format!("{}.{}", lhs_norm, normalize_expr(&field)),
+                            rhs: normalize_expr(&strip_option_wrapper(&value)),
+                        },
+                        span: span_from_offset(file, src, body_offset + start),
+                    });
+                }
+            } else if let Some(fields) = parse_struct_literal_fields(lhs) {
+                for (field, value) in fields {
+                    out.push(Predicate {
+                        atom: PredicateAtom {
+                            kind: "eq".to_string(),
+                            lhs: format!("{}.{}", rhs_norm, normalize_expr(&field)),
+                            rhs: normalize_expr(&strip_option_wrapper(&value)),
+                        },
+                        span: span_from_offset(file, src, body_offset + start),
+                    });
+                }
+            }
         }
         cursor = close + 1;
     }
     out
+}
+
+fn parse_struct_literal_fields(input: &str) -> Option<Vec<(String, String)>> {
+    let expr = input.trim();
+    let open = expr.find('{')?;
+    let close = find_matching_brace(expr, open)?;
+    if close + 1 != expr.len() {
+        return None;
+    }
+    let body = expr[open + 1..close].trim();
+    if body.is_empty() {
+        return Some(vec![]);
+    }
+    let mut out = Vec::new();
+    for part in split_top_level_parts(body) {
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = split_top_level_colon(&part) {
+            out.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    Some(out)
+}
+
+fn strip_option_wrapper(input: &str) -> String {
+    let mut s = input.trim().to_string();
+    loop {
+        let trimmed = s.trim();
+        if trimmed.starts_with("Some(") && trimmed.ends_with(')') {
+            s = trimmed[5..trimmed.len() - 1].to_string();
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+fn split_top_level_parts(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            ',' if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 => {
+                out.push(input[start..idx].trim().to_string());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < input.len() {
+        out.push(input[start..].trim().to_string());
+    }
+    out
+}
+
+fn split_top_level_colon(input: &str) -> Option<(&str, &str)> {
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            ':' if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 => {
+                let lhs = input[..idx].trim();
+                let rhs = input[idx + 1..].trim();
+                return Some((lhs, rhs));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_assert_predicates(

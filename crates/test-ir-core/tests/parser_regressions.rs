@@ -84,6 +84,51 @@ it("type", () => {
 }
 
 #[test]
+fn ts_string_literals_starting_with_as_are_preserved() {
+    let suite = compile_ts(
+        r#"import { expect, it } from "vitest";
+it("assistant literal", () => {
+  expect("assistant").toBe("assistant");
+});
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms.iter().any(|a| {
+        a.kind == "eq" && a.lhs == "\"assistant\"" && a.rhs == "\"assistant\""
+    }));
+}
+
+#[test]
+fn ts_to_equal_object_containing_is_lowered_to_field_predicates() {
+    let suite = compile_ts(
+        r#"import { expect, it } from "vitest";
+it("object containing lower", () => {
+  expect(expandCalls[0]?.args?.[0]).toEqual(
+    expect.objectContaining({ summaryId: "sumA", tokenCap: 120 })
+  );
+});
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms.iter().any(|a| {
+        a.kind == "eq"
+            && a.lhs.ends_with(".summaryid")
+            && a.lhs.contains("expandcalls[0]")
+            && a.rhs == "\"suma\""
+    }));
+    assert!(atoms.iter().any(|a| {
+        a.kind == "eq"
+            && a.lhs.ends_with(".tokencap")
+            && a.lhs.contains("expandcalls[0]")
+            && a.rhs == "120"
+    }));
+}
+
+#[test]
 fn rust_assert_ne_macro_is_parsed() {
     let suite = compile_rust(
         r#"#[test]
@@ -104,11 +149,48 @@ fn rust_let_expect_binding_emits_presence_predicate() {
     let suite = compile_rust(
         r#"#[test]
 fn presence_from_expect_binding() {
-    let conversation = store
-        .get_conversation_by_session_id("abc")
+    let leaf_summary = Some("sum_1")
         .expect("ok")
         .expect("exists");
-    assert_eq!(conversation.id, 1);
+    assert_eq!(leaf_summary, "sum_1");
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms.iter().any(|a| {
+        a.kind == "is_present" && a.lhs == "leafsummary" && a.rhs.is_empty()
+    }));
+}
+
+#[test]
+fn rust_let_expect_binding_does_not_emit_generic_conversation_presence() {
+    let suite = compile_rust(
+        r#"#[test]
+fn no_generic_presence_binding() {
+    let conversation = Some(1).expect("exists");
+    assert_eq!(conversation, 1);
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(!atoms.iter().any(|a| {
+        a.kind == "is_present" && a.lhs == "conversation" && a.rhs.is_empty()
+    }));
+}
+
+#[test]
+fn rust_field_assertion_infers_conversation_presence() {
+    let suite = compile_rust(
+        r#"#[test]
+fn infers_presence() {
+    let conversation = store
+        .get_or_create_conversation("s", None)
+        .expect("ok");
+    assert_eq!(conversation.conversation_id, 1);
 }
 "#,
     );
@@ -117,5 +199,43 @@ fn presence_from_expect_binding() {
     let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
     assert!(atoms.iter().any(|a| {
         a.kind == "is_present" && a.lhs == "conversation" && a.rhs.is_empty()
+    }));
+}
+
+#[test]
+fn rust_assert_eq_struct_literal_emits_field_predicates() {
+    let suite = compile_rust(
+        r#"#[derive(Debug, PartialEq)]
+struct ExpandInput {
+    summary_id: &'static str,
+    token_cap: Option<i32>,
+    include_messages: Option<bool>,
+}
+
+#[test]
+fn struct_eq_fields() {
+    let call = ExpandInput { summary_id: "sum_a", token_cap: Some(300), include_messages: Some(true) };
+    assert_eq!(
+        call,
+        ExpandInput {
+            summary_id: "sum_a",
+            token_cap: Some(300),
+            include_messages: Some(true),
+        }
+    );
+}
+"#,
+    );
+
+    assert_eq!(suite.tests.len(), 1);
+    let atoms: Vec<_> = suite.tests[0].predicates.iter().map(|p| p.atom.clone()).collect();
+    assert!(atoms.iter().any(|a| {
+        a.kind == "eq" && a.lhs == "call.summaryid" && a.rhs == "\"suma\""
+    }));
+    assert!(atoms.iter().any(|a| {
+        a.kind == "eq" && a.lhs == "call.tokencap" && a.rhs == "300"
+    }));
+    assert!(atoms.iter().any(|a| {
+        a.kind == "eq" && a.lhs == "call.includemessages" && a.rhs == "true"
     }));
 }

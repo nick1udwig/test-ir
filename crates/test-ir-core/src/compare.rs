@@ -310,6 +310,36 @@ fn compare_predicates(
         }
     }
 
+    for (g_idx, (g_atom, _g_pred)) in ground_canonical.iter().enumerate() {
+        if ground_used[g_idx] {
+            continue;
+        }
+        let Some(expanded) = expand_object_containing_predicate(g_atom) else {
+            continue;
+        };
+        if expanded.is_empty() {
+            continue;
+        }
+        let mut picked = Vec::with_capacity(expanded.len());
+        let mut all_found = true;
+        for field_atom in &expanded {
+            if let Some((d_idx, _)) = derived_canonical.iter().enumerate().find(|(idx, (d_atom, _))| {
+                !derived_used[*idx] && predicate_atoms_equivalent_with_call_arg_flex(field_atom, d_atom)
+            }) {
+                picked.push(d_idx);
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+        if all_found {
+            ground_used[g_idx] = true;
+            for d_idx in picked {
+                derived_used[d_idx] = true;
+            }
+        }
+    }
+
     for (g_idx, (g_atom, g_pred)) in ground_canonical.iter().enumerate() {
         if ground_used[g_idx] {
             continue;
@@ -410,6 +440,10 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
         atom.lhs = "summarizecalls.len()".to_string();
     }
 
+    if is_parents_leaf_link_expr(&atom.lhs) {
+        atom.lhs = "parentsleafsummarylink".to_string();
+    }
+
     if let Some(depth) = parse_condensed_depth_some_call(&atom.lhs) {
         atom.lhs = format!("depth{}exists", depth);
     }
@@ -419,6 +453,59 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
     }
     if atom.lhs == "condensedsummaries.len()" {
         atom.lhs = "condensedcount".to_string();
+    }
+
+    if atom.kind == "neq" && atom.rhs == "0" && atom.lhs.ends_with(".len()") {
+        atom.kind = "gte".to_string();
+        atom.rhs = "1".to_string();
+    }
+    if atom.kind == "gt" && atom.rhs == "0" && atom.lhs.ends_with(".len()") {
+        atom.kind = "gte".to_string();
+        atom.rhs = "1".to_string();
+    }
+    if atom.kind == "neq" && atom.rhs == "0" && atom.lhs.ends_with("count") {
+        atom.kind = "gte".to_string();
+        atom.rhs = "1".to_string();
+    }
+    if atom.kind == "gt" && atom.rhs == "0" && atom.lhs.ends_with("count") {
+        atom.kind = "gte".to_string();
+        atom.rhs = "1".to_string();
+    }
+    if atom.kind == "eq"
+        && atom.rhs == "0"
+        && atom.lhs.ends_with(".len()")
+        && !atom.lhs.contains("calls")
+    {
+        atom.kind = "is_absent".to_string();
+        atom.lhs = atom.lhs.trim_end_matches(".len()").to_string();
+        atom.rhs.clear();
+    }
+    if atom.kind == "gte"
+        && atom.rhs == "1"
+        && atom.lhs.ends_with(".len()")
+        && !atom.lhs.contains("calls")
+    {
+        atom.kind = "is_present".to_string();
+        atom.lhs = atom.lhs.trim_end_matches(".len()").to_string();
+        atom.rhs.clear();
+    }
+    if atom.kind == "eq" && atom.rhs == "0" && atom.lhs.ends_with("count") {
+        atom.kind = "is_absent".to_string();
+        atom.rhs.clear();
+    }
+    if atom.kind == "gte" && atom.rhs == "1" && atom.lhs.ends_with("count") {
+        atom.kind = "is_present".to_string();
+        atom.rhs.clear();
+    }
+
+    if atom.lhs == "delegatedsessionkey" {
+        if atom.kind == "is_present" {
+            atom.kind = "neq".to_string();
+            atom.rhs = "\"\"".to_string();
+        } else if atom.kind == "is_absent" {
+            atom.kind = "eq".to_string();
+            atom.rhs = "\"\"".to_string();
+        }
     }
 
     if let Some((container, needle)) = parse_some_name_eq_call(&atom.lhs) {
@@ -520,6 +607,23 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
         }
     }
 
+    if let Some((target, expected)) = parse_matches_enum_call(&atom.lhs) {
+        let bool_expected_true = match (atom.kind.as_str(), atom.rhs.as_str()) {
+            ("eq", "true") => Some(true),
+            ("eq", "false") => Some(false),
+            ("neq", "true") => Some(false),
+            ("neq", "false") => Some(true),
+            _ => None,
+        };
+        if let Some(expected_true) = bool_expected_true
+            && let Some(literal) = map_enum_pattern_to_literal(&expected)
+        {
+            atom.kind = if expected_true { "eq" } else { "neq" }.to_string();
+            atom.lhs = target;
+            atom.rhs = format!("\"{}\"", literal);
+        }
+    }
+
     if (atom.kind == "eq" || atom.kind == "neq")
         && (atom.rhs == "true" || atom.rhs == "false")
         && let Some((lhs, op, rhs)) = parse_binary_comparison(&atom.lhs)
@@ -542,7 +646,177 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
             atom.rhs = rhs;
         }
     }
+
+    if atom.lhs == "delegatedsessionkey.len()" {
+        if (atom.kind == "neq" && atom.rhs == "0")
+            || (atom.kind == "gt" && atom.rhs == "0")
+            || (atom.kind == "gte" && atom.rhs == "1")
+        {
+            atom.kind = "neq".to_string();
+            atom.lhs = "delegatedsessionkey".to_string();
+            atom.rhs = "\"\"".to_string();
+        } else if (atom.kind == "eq" && atom.rhs == "0")
+            || (atom.kind == "lt" && atom.rhs == "1")
+            || (atom.kind == "lte" && atom.rhs == "0")
+        {
+            atom.kind = "eq".to_string();
+            atom.lhs = "delegatedsessionkey".to_string();
+            atom.rhs = "\"\"".to_string();
+        }
+    }
     atom
+}
+
+fn expand_object_containing_predicate(atom: &PredicateAtom) -> Option<Vec<PredicateAtom>> {
+    if atom.kind != "eq" {
+        return None;
+    }
+    let body = parse_expect_object_containing_body(&atom.rhs)?;
+    let mut out = Vec::new();
+    for part in split_top_level_csv_parts(&body) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (key, value) = split_top_level_colon_once(trimmed)?;
+        let key_norm = normalize_predicate_expr(key.trim());
+        let value_norm = normalize_predicate_expr(value.trim());
+        let lhs = format!("{}.{}", atom.lhs, key_norm);
+        if value_norm.starts_with("expectany(") || value_norm.starts_with("expect.any(") {
+            out.push(PredicateAtom {
+                kind: "is_present".to_string(),
+                lhs,
+                rhs: String::new(),
+            });
+        } else {
+            out.push(PredicateAtom {
+                kind: "eq".to_string(),
+                lhs,
+                rhs: value_norm,
+            });
+        }
+    }
+    Some(out)
+}
+
+fn parse_expect_object_containing_body(rhs: &str) -> Option<String> {
+    let prefix = "expect.objectcontaining({";
+    if !rhs.starts_with(prefix) || !rhs.ends_with("})") {
+        return None;
+    }
+    Some(rhs[prefix.len()..rhs.len() - 2].to_string())
+}
+
+fn split_top_level_csv_parts(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            ',' if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 => {
+                let part = input[start..idx].trim();
+                if !part.is_empty() {
+                    out.push(part.to_string());
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+fn split_top_level_colon_once(input: &str) -> Option<(&str, &str)> {
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            ':' if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 => {
+                return Some((input[..idx].trim(), input[idx + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn predicate_atoms_equivalent_with_call_arg_flex(a: &PredicateAtom, b: &PredicateAtom) -> bool {
+    if a.kind != b.kind || a.rhs != b.rhs {
+        return false;
+    }
+    if a.lhs == b.lhs {
+        return true;
+    }
+    let a_stripped = strip_call_arg_segment(&a.lhs);
+    let b_stripped = strip_call_arg_segment(&b.lhs);
+    a_stripped == b.lhs || b_stripped == a.lhs || a_stripped == b_stripped
+}
+
+fn strip_call_arg_segment(lhs: &str) -> String {
+    lhs.replace(".args[0].", ".")
 }
 
 fn normalize_predicate_expr(input: &str) -> String {
@@ -552,6 +826,7 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace('_', "");
     s = s.replace('&', "");
     s = s.replace("*", "");
+    s = s.replace("?.", ".");
     s = s.replace(".length", ".len()");
     s = s.replace(".isempty()", ".len()==0");
     s = s.replace(".is_empty()", ".len()==0");
@@ -569,8 +844,12 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace(".andthen(v)", "");
     s = s.replace("summarizecalls[0]?.options?.", "first.");
     s = s.replace("summarizecalls[0]?.", "first.");
+    s = s.replace("summarizecalls[0].options.", "first.");
+    s = s.replace("summarizecalls[0].", "first.");
     s = s.replace("depthzerocall?.options?.", "first.");
     s = s.replace("depthzerocall?.", "first.");
+    s = s.replace("depthzerocall.options.", "first.");
+    s = s.replace("depthzerocall.", "first.");
     s = s.replace("torfc3339()", "toiso()");
     s = s.replace("toisostring()", "toiso()");
     s = strip_balanced_wrappers(&s);
@@ -588,14 +867,22 @@ fn normalize_predicate_expr(input: &str) -> String {
         r"::\<[^>]*\>",
         r"collect\([^)]*\)",
         r"as\{[^}]*\}",
-        r"as[a-z0-9_<>\[\]\|?:]+",
     ] {
         let re = Regex::new(pat).expect("valid regex");
         s = re.replace_all(&s, "").to_string();
     }
+    let re_numeric_casts =
+        Regex::new(r"as(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|f32|f64|bool)")
+            .expect("regex");
+    s = re_numeric_casts.replace_all(&s, "").to_string();
+    let re_string_casts = Regex::new(r"as(?:str|string)").expect("regex");
+    s = re_string_casts.replace_all(&s, "").to_string();
 
     let re_and_then_suffix = Regex::new(r"\.andthen\(\|[^|]+\|.*\)$").expect("regex");
     s = re_and_then_suffix.replace_all(&s, "").to_string();
+
+    let re_parenthesized_index = Regex::new(r"^\(([a-z0-9\.\[\]]+)\)\[([0-9]+)\]").expect("regex");
+    s = re_parenthesized_index.replace_all(&s, "$1[$2]").to_string();
 
     let re_mock_calls = Regex::new(r"([a-z0-9\.]+)\.mock\.calls").expect("regex");
     s = re_mock_calls.replace_all(&s, "$1.calls").to_string();
@@ -644,6 +931,11 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace(".tolowercase()", ".tolowercase()");
     s = s.replace("result.detailsas", "result.details");
     s = s.replace("detailsas", "details");
+    s = s.replace("result.messages[", "messages[");
+    s = s.replace("result.messages.len()", "messages.len()");
+    if s == "result.messages" {
+        s = "messages".to_string();
+    }
     if s.starts_with("retrieval.") && s.contains("calls") {
         s = s.trim_start_matches("retrieval.").to_string();
     }
@@ -667,8 +959,11 @@ fn normalize_predicate_expr(input: &str) -> String {
         "ok" => "result.ok".to_string(),
         "compacted" => "result.compacted".to_string(),
         "estimatedtokens" => "result.estimatedtokens".to_string(),
-        "messages" => "result.messages".to_string(),
+        "messages" => "messages".to_string(),
+        "content" => "messages[0].content".to_string(),
         "status" => "result.status".to_string(),
+        "reason" => "result.reason".to_string(),
+        "firstsource" => "firstsourcetext".to_string(),
         "re" => "result.re".to_string(),
         "callcount" => "callgatewaymockcalls.len()".to_string(),
         "callgatewaycount" => "callgatewaymockcalls.len()".to_string(),
@@ -678,6 +973,18 @@ fn normalize_predicate_expr(input: &str) -> String {
         _ => s,
     };
     s = s.replace("h.conversationid", "convid");
+    s = s.replace(
+        "h.convstore.getmessagecount",
+        "engine.getconversationstore().getmessagecount",
+    );
+    s = s.replace(
+        "h.sumstore.getcontextitems",
+        "engine.getsummarystore().getcontextitems",
+    );
+    let re_first_source = Regex::new(r"\bfirstsource\b").expect("regex");
+    s = re_first_source
+        .replace_all(&s, "firstsourcetext")
+        .to_string();
     let re_parent_depths = Regex::new(r"\bparentdepths\b").expect("regex");
     s = re_parent_depths
         .replace_all(&s, "distinctparentdepths")
@@ -685,6 +992,10 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("createdsummary.", "created.");
     s = s.replace("delegatedcontext.", "delegated.");
     s = s.replace("delegatedkey", "delegatedsessionkey");
+    s = s.replace("roundone.", "round1.");
+    s = s.replace("allsummaries.len()", "sumstore.summaries.len()");
+    s = s.replace("leaf.len()", "leafsummaries.len()");
+    s = s.replace("condensed.len()", "condensedcount");
     s = s.replace(
         "resolvedelegatedexpansiongrantid(key)",
         "resolvedelegatedexpansiongrantid(delegatedsessionkey)",
@@ -709,6 +1020,10 @@ fn normalize_predicate_expr(input: &str) -> String {
         s = format!("\"{}\"", suffix.as_str());
     }
 
+    while s.starts_with('.') {
+        s.remove(0);
+    }
+
     s
 }
 
@@ -731,6 +1046,31 @@ fn parse_starts_with_call(lhs: &str) -> Option<(String, String)> {
     let mut prefix = caps.get(2)?.as_str().trim().to_string();
     prefix = prefix.trim_matches('"').trim_matches('\'').to_string();
     Some((target, prefix))
+}
+
+fn parse_matches_enum_call(lhs: &str) -> Option<(String, String)> {
+    let re = Regex::new(r"^matches!\(([^,]+),([^)]+)\)$").expect("valid regex");
+    let caps = re.captures(lhs)?;
+    let target = caps.get(1)?.as_str().trim().to_string();
+    let pattern = caps.get(2)?.as_str().trim().to_string();
+    Some((target, pattern))
+}
+
+fn map_enum_pattern_to_literal(pattern: &str) -> Option<&'static str> {
+    if pattern.contains('|') || pattern.contains(" if ") {
+        return None;
+    }
+
+    match pattern {
+        "messageroleassistant" => Some("assistant"),
+        "messageroletool" => Some("tool"),
+        "messageroleuser" => Some("user"),
+        "messagerolesystem" => Some("system"),
+        "messageparttypetool" => Some("tool"),
+        "messageparttypetext" => Some("text"),
+        "messageparttypetoolresult" => Some("toolresult"),
+        _ => None,
+    }
 }
 
 fn parse_some_name_eq_call(lhs: &str) -> Option<(String, String)> {
@@ -793,6 +1133,12 @@ fn is_type_literal(rhs: &str) -> bool {
         rhs,
         "\"string\"" | "\"number\"" | "\"boolean\"" | "\"function\"" | "\"array\"" | "\"object\""
     )
+}
+
+fn is_parents_leaf_link_expr(lhs: &str) -> bool {
+    lhs.starts_with("parents.")
+        && (lhs.contains("summaryid==parent.summaryid")
+            || lhs.contains("summaryid===p.parentsummaryid"))
 }
 
 fn normalize_sanitize_query_rhs(input: &str) -> String {
@@ -1040,7 +1386,11 @@ fn bigrams(s: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonicalize_predicate_atom, is_stricter_predicate, normalize_predicate_expr};
+    use super::{
+        canonicalize_predicate_atom, expand_object_containing_predicate,
+        is_stricter_predicate, normalize_predicate_expr,
+        predicate_atoms_equivalent_with_call_arg_flex,
+    };
     use crate::ir::PredicateAtom;
 
     #[test]
@@ -1264,8 +1614,8 @@ mod tests {
         };
         let canonical2 = canonicalize_predicate_atom(atom2);
         assert_eq!(canonical2.lhs, "condensedcount");
-        assert_eq!(canonical2.kind, "eq");
-        assert_eq!(canonical2.rhs, "0");
+        assert_eq!(canonical2.kind, "is_absent");
+        assert!(canonical2.rhs.is_empty());
     }
 
     #[test]
@@ -1299,5 +1649,167 @@ mod tests {
         };
         let canonical = canonicalize_predicate_atom(atom);
         assert_eq!(canonical.rhs, "\"\"");
+    }
+
+    #[test]
+    fn normalize_expr_maps_round_aliases_and_summary_count_aliases() {
+        assert_eq!(
+            normalize_predicate_expr("roundOne.actionTaken"),
+            "round1.actiontaken"
+        );
+        assert_eq!(
+            normalize_predicate_expr("allSummaries.length"),
+            "sumstore.summaries.len()"
+        );
+        assert_eq!(
+            normalize_predicate_expr("leaf.len()"),
+            "leafsummaries.len()"
+        );
+        assert_eq!(normalize_predicate_expr("content"), "messages[0].content");
+        assert_eq!(normalize_predicate_expr("firstSource"), "firstsourcetext");
+        assert_eq!(
+            normalize_predicate_expr("h.convStore.getMessageCount(conversation.conversationId)"),
+            "engine.getconversationstore().getmessagecount(conversation.conversationid)"
+        );
+        assert_eq!(
+            normalize_predicate_expr("h.sumStore.getContextItems(conversation.conversationId)"),
+            "engine.getsummarystore().getcontextitems(conversation.conversationid)"
+        );
+    }
+
+    #[test]
+    fn canonicalize_len_nonzero_comparisons_to_gte_one() {
+        let atom = PredicateAtom {
+            kind: "neq".to_string(),
+            lhs: "parents.len()".to_string(),
+            rhs: "0".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "is_present");
+        assert_eq!(canonical.lhs, "parents");
+        assert!(canonical.rhs.is_empty());
+    }
+
+    #[test]
+    fn canonicalize_parents_leaf_link_patterns() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "parents.iter().any(|parent|leaf.iter().any(|row|row.summaryid==parent.summaryid))"
+                .to_string(),
+            rhs: "true".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.lhs, "parentsleafsummarylink");
+    }
+
+    #[test]
+    fn canonicalize_count_presence_absence() {
+        let atom = PredicateAtom {
+            kind: "gte".to_string(),
+            lhs: "condensedCount".to_string(),
+            rhs: "1".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "is_present");
+        assert_eq!(canonical.lhs, "condensedcount");
+        assert!(canonical.rhs.is_empty());
+
+        let atom2 = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "condensedCount".to_string(),
+            rhs: "0".to_string(),
+        };
+        let canonical2 = canonicalize_predicate_atom(atom2);
+        assert_eq!(canonical2.kind, "is_absent");
+        assert_eq!(canonical2.lhs, "condensedcount");
+        assert!(canonical2.rhs.is_empty());
+    }
+
+    #[test]
+    fn normalize_expr_preserves_assistant_literal() {
+        assert_eq!(normalize_predicate_expr(r#""assistant""#), r#""assistant""#);
+    }
+
+    #[test]
+    fn canonicalize_matches_message_role_to_literal_eq() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "matches!(stored[0].role, MessageRole::Assistant)".to_string(),
+            rhs: "true".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "eq");
+        assert_eq!(canonical.lhs, "storedmessages[0].role");
+        assert_eq!(canonical.rhs, r#""assistant""#);
+    }
+
+    #[test]
+    fn canonicalize_matches_message_part_type_to_literal_eq() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "matches!(parts[0].partType, MessagePartType::ToolResult)".to_string(),
+            rhs: "true".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "eq");
+        assert_eq!(canonical.lhs, "parts[0].parttype");
+        assert_eq!(canonical.rhs, r#""toolresult""#);
+    }
+
+    #[test]
+    fn canonicalize_delegated_session_key_presence_to_non_empty_string_check() {
+        let atom = PredicateAtom {
+            kind: "neq".to_string(),
+            lhs: "delegatedSessionKey.len()".to_string(),
+            rhs: "0".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "neq");
+        assert_eq!(canonical.lhs, "delegatedsessionkey");
+        assert_eq!(canonical.rhs, r#""""#);
+    }
+
+    #[test]
+    fn canonicalize_bool_comparison_for_delegated_session_key_len() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "delegatedSessionKey.len() != 0".to_string(),
+            rhs: "true".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.kind, "neq");
+        assert_eq!(canonical.lhs, "delegatedsessionkey");
+        assert_eq!(canonical.rhs, r#""""#);
+    }
+
+    #[test]
+    fn expand_object_containing_predicate_to_field_atoms() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "expandcalls[0].args[0]".to_string(),
+            rhs: "expect.objectcontaining({summaryid:\"suma\",tokencap:120,})".to_string(),
+        };
+        let expanded = expand_object_containing_predicate(&atom).expect("expanded");
+        assert!(expanded.iter().any(|a| {
+            a.kind == "eq" && a.lhs == "expandcalls[0].args[0].summaryid" && a.rhs == "\"suma\""
+        }));
+        assert!(expanded
+            .iter()
+            .any(|a| a.kind == "eq" && a.lhs == "expandcalls[0].args[0].tokencap" && a.rhs == "120"));
+    }
+
+    #[test]
+    fn predicate_atom_equivalence_allows_args0_segment_flex() {
+        let ground = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "expandcalls[0].args[0].summaryid".to_string(),
+            rhs: "\"suma\"".to_string(),
+        };
+        let derived = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "expandcalls[0].summaryid".to_string(),
+            rhs: "\"suma\"".to_string(),
+        };
+        assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground, &derived));
     }
 }

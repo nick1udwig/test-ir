@@ -253,6 +253,43 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
                 let args = &body[chain + 1..arg_close];
                 let arg = first_argument(args);
                 let mut lhs_final = lhs.clone();
+                if (matcher == "toBe" || matcher == "toEqual") && !is_not {
+                    if let Some(object_src) = extract_object_like_arg(arg) {
+                        let mut lowered_fields = 0usize;
+                        for (key, value) in parse_object_fields(&object_src) {
+                            lowered_fields += 1;
+                            let key_norm = normalize_expr(&key);
+                            let field_lhs = format!("{}.{}", lhs, key_norm);
+                            let value_norm = normalize_expr(&value);
+                            if value_norm.starts_with("expect.any(")
+                                || value_norm.starts_with("expectany(")
+                            {
+                                emitted.push(PredicateAtom {
+                                    kind: "is_present".to_string(),
+                                    lhs: field_lhs,
+                                    rhs: String::new(),
+                                });
+                            } else {
+                                emitted.push(PredicateAtom {
+                                    kind: "eq".to_string(),
+                                    lhs: field_lhs,
+                                    rhs: value_norm,
+                                });
+                            }
+                        }
+                        if lowered_fields > 0 {
+                            end_cursor = arg_close + 1;
+                            for atom in emitted {
+                                out.push(Predicate {
+                                    atom,
+                                    span: span_from_offset(file, src, body_offset + start),
+                                });
+                            }
+                            cursor = end_cursor.max(expect_close + 1);
+                            continue;
+                        }
+                    }
+                }
                 let kind = match (matcher, is_not) {
                     ("toContain", true) => "not_contains",
                     ("toContain", false) => "contains",
@@ -483,14 +520,11 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
 }
 
 fn normalize_expr(input: &str) -> String {
-    let mut s = input
-        .trim()
-        .trim_end_matches(';')
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>();
+    let mut s = input.trim().trim_end_matches(';').to_string();
 
     s = unwrap_vi_mocked(&s);
+    s = strip_ts_casts(&s);
+    s = s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
     s = s.replace("!.", ".");
     s = s.replace(".length", ".len()");
     s = s.replace("undefined", "none");
@@ -498,7 +532,6 @@ fn normalize_expr(input: &str) -> String {
     s = s.replace("expect.any(", "expectany(");
     s = s.replace(".toisostring()", ".toiso()");
     s = s.replace(".torfc3339()", ".toiso()");
-    s = strip_ts_casts(&s);
     s = s.replace('_', "");
     s.to_ascii_lowercase()
 }
@@ -516,11 +549,27 @@ fn unwrap_vi_mocked(input: &str) -> String {
 }
 
 fn strip_ts_casts(input: &str) -> String {
+    // Strip TypeScript `as <Type>` casts before whitespace compaction so literals
+    // like `"assistant"` are not corrupted by over-eager `as...` matching.
     let mut s = input.to_string();
-    let re_as_obj = Regex::new(r"as\{[^}]*\}").expect("valid regex");
-    s = re_as_obj.replace_all(&s, "").to_string();
-    let re_as_simple = Regex::new(r"as[A-Za-z0-9_<>\[\]\|?:]+").expect("valid regex");
-    s = re_as_simple.replace_all(&s, "").to_string();
+    let re_as = Regex::new(
+        r"(?x)
+        \s+as\s+
+        (?:
+            \{[^{}]*\}
+            |
+            [A-Za-z_][A-Za-z0-9_<>\[\]\{\}\|?:,\s]*
+        )
+    ",
+    )
+    .expect("valid regex");
+    loop {
+        let next = re_as.replace_all(&s, "").to_string();
+        if next == s {
+            break;
+        }
+        s = next;
+    }
     s
 }
 
