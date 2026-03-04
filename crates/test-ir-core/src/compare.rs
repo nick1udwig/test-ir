@@ -963,13 +963,41 @@ fn predicate_atoms_equivalent_with_call_arg_flex(a: &PredicateAtom, b: &Predicat
     if a.lhs == b.lhs {
         return true;
     }
+    if lhs_equivalent_with_result_prefix(&a.lhs, &b.lhs) {
+        return true;
+    }
+    if lhs_equivalent_count_alias(&a.lhs, &b.lhs) {
+        return true;
+    }
     let a_stripped = strip_call_arg_segment(&a.lhs);
     let b_stripped = strip_call_arg_segment(&b.lhs);
-    a_stripped == b.lhs || b_stripped == a.lhs || a_stripped == b_stripped
+    a_stripped == b.lhs
+        || b_stripped == a.lhs
+        || a_stripped == b_stripped
+        || lhs_equivalent_with_result_prefix(&a_stripped, &b_stripped)
 }
 
 fn strip_call_arg_segment(lhs: &str) -> String {
     lhs.replace(".args[0].", ".")
+}
+
+fn lhs_equivalent_with_result_prefix(a: &str, b: &str) -> bool {
+    if let Some(a_trimmed) = a.strip_prefix("result.")
+        && a_trimmed == b
+    {
+        return true;
+    }
+    if let Some(b_trimmed) = b.strip_prefix("result.")
+        && b_trimmed == a
+    {
+        return true;
+    }
+    false
+}
+
+fn lhs_equivalent_count_alias(a: &str, b: &str) -> bool {
+    (a == "count" && b.contains("getmessagecount("))
+        || (b == "count" && a.contains("getmessagecount("))
 }
 
 fn normalize_predicate_expr(input: &str) -> String {
@@ -1076,6 +1104,9 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = re_single_calls.replace_all(&s, "${1}calls").to_string();
     let re_calls_fn_len = Regex::new(r"([a-z0-9]+calls)\(\)\.len\(\)").expect("regex");
     s = re_calls_fn_len.replace_all(&s, "$1.len()").to_string();
+    let re_calls_atomic_load =
+        Regex::new(r"([a-z0-9]+calls)\.load\(orderingseqcst\)").expect("regex");
+    s = re_calls_atomic_load.replace_all(&s, "$1.len()").to_string();
     let re_call_double_index = Regex::new(r"([a-z0-9]+calls\[[0-9]+\])\[[0-9]+\]").expect("regex");
     s = re_call_double_index.replace_all(&s, "$1").to_string();
     let re_call_double_index_dot =
@@ -1083,6 +1114,7 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = re_call_double_index_dot.replace_all(&s, "$1").to_string();
     s = s.replace("completecalls", "expandcalls");
     s = s.replace("callgatewaymockcalls", "expandcalls");
+    s = s.replace("summarizetextcalls.len()", "expandcalls.len()");
 
     let re_get_field = Regex::new(r#"([a-z0-9\.\[\]]+)\.get\("([a-z0-9]+)"\)"#).expect("regex");
     s = re_get_field.replace_all(&s, "$1.$2").to_string();
@@ -1152,6 +1184,12 @@ fn normalize_predicate_expr(input: &str) -> String {
     } else if s.starts_with("calls[") {
         s = format!("expand{}", s);
     }
+    if let Some(canonical) = canonicalize_extension_from_name_or_mime_call(&s) {
+        s = canonical;
+    }
+    if let Some(canonical) = canonicalize_detect_multihop_indicator_call(&s) {
+        s = canonical;
+    }
     s = s.replace(".andthen(value)", "");
     s = s.replace(".andthen(v)", "");
     s = match s.as_str() {
@@ -1167,8 +1205,8 @@ fn normalize_predicate_expr(input: &str) -> String {
         "reason" => "result.reason".to_string(),
         "firstsource" => "firstsourcetext".to_string(),
         "re" => "result.re".to_string(),
-        "callcount" => "callgatewaymockcalls.len()".to_string(),
-        "callgatewaycount" => "callgatewaymockcalls.len()".to_string(),
+        "callcount" => "expandcalls.len()".to_string(),
+        "callgatewaycount" => "expandcalls.len()".to_string(),
         "normalcallcount" => "normalcalls".to_string(),
         "aggressivecallcount" => "aggressivecalls".to_string(),
         "live" => "livemessages".to_string(),
@@ -1220,6 +1258,9 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("storedmessages.len()", "messages.len()");
     if s == "storedmessages" {
         s = "messages".to_string();
+    }
+    if s.starts_with("file.") {
+        s = format!("result.{}", s);
     }
     if s.starts_with("summary.") {
         s = format!("result.{}", s);
@@ -1497,6 +1538,41 @@ fn normalize_sanitize_query_lhs(lhs: &str) -> String {
 fn skeletonize_word_tokens(input: &str) -> String {
     let re_words = Regex::new(r"[a-z0-9_]+").expect("regex");
     re_words.replace_all(input, "tok").to_string()
+}
+
+fn canonicalize_extension_from_name_or_mime_call(input: &str) -> Option<String> {
+    if !input.starts_with("extensionfromnameormime(") || !input.ends_with(')') {
+        return None;
+    }
+    let inner = &input["extensionfromnameormime(".len()..input.len() - 1];
+    let parts = split_top_level_csv_parts(inner);
+    if parts.len() != 2 {
+        return None;
+    }
+    let filename = unwrap_named_wrapper_call(parts[0].trim(), "some")
+        .unwrap_or_else(|| parts[0].trim().to_string());
+    let mime = unwrap_named_wrapper_call(parts[1].trim(), "some")
+        .unwrap_or_else(|| parts[1].trim().to_string());
+    Some(format!("extensionfromnameormime({filename},{mime})"))
+}
+
+fn canonicalize_detect_multihop_indicator_call(input: &str) -> Option<String> {
+    if !input.starts_with("detectmultihopindicator(") || !input.ends_with(')') {
+        return None;
+    }
+    let inner = &input["detectmultihopindicator(".len()..input.len() - 1];
+    let parts = split_top_level_csv_parts(inner);
+    if parts.len() < 3 {
+        return None;
+    }
+    let query = unwrap_named_wrapper_call(parts[0].trim(), "some")
+        .unwrap_or_else(|| parts[0].trim().to_string());
+    let requested_depth = unwrap_named_wrapper_call(parts[1].trim(), "some")
+        .unwrap_or_else(|| parts[1].trim().to_string());
+    let candidate_count = parts[2].trim();
+    Some(format!(
+        "detectmultihopindicator({{query:{query},requestedmaxdepth:{requested_depth},candidatesummarycount:{candidate_count},}})"
+    ))
 }
 
 fn parse_binary_comparison(input: &str) -> Option<(String, &'static str, String)> {
@@ -1834,6 +1910,14 @@ mod tests {
             normalize_predicate_expr("completecalls().len()"),
             "expandcalls.len()"
         );
+        assert_eq!(
+            normalize_predicate_expr("expandCalls.load(Ordering::SeqCst)"),
+            "expandcalls.len()"
+        );
+        assert_eq!(
+            normalize_predicate_expr("summarizeTextCalls.length"),
+            "expandcalls.len()"
+        );
     }
 
     #[test]
@@ -1883,11 +1967,11 @@ mod tests {
     fn normalize_expr_maps_gateway_count_aliases() {
         assert_eq!(
             normalize_predicate_expr("callGatewayCount"),
-            "callgatewaymockcalls.len()"
+            "expandcalls.len()"
         );
         assert_eq!(
             normalize_predicate_expr("callCount"),
-            "callgatewaymockcalls.len()"
+            "expandcalls.len()"
         );
     }
 
@@ -1913,6 +1997,36 @@ mod tests {
         assert_eq!(
             normalize_predicate_expr("(engine.getSummaryStore().getContextItems(conversation.conversationId)).length,"),
             "engine.getsummarystore().getcontextitems(conversation.conversationid).len()"
+        );
+        assert_eq!(
+            normalize_predicate_expr("file.storageUri"),
+            "result.file.storageuri"
+        );
+    }
+
+    #[test]
+    fn normalize_expr_canonicalizes_detect_multihop_arg_forms() {
+        assert_eq!(
+            normalize_predicate_expr(
+                "detectMultiHopIndicator(Some(\"normal\"), Some(expansionRoutingThresholds.multiHopDepthThreshold), 1,)"
+            ),
+            "detectmultihopindicator({query:\"normal\",requestedmaxdepth:expansionroutingthresholds.multihopdepththreshold,candidatesummarycount:1,})"
+        );
+    }
+
+    #[test]
+    fn normalize_expr_canonicalizes_extension_from_name_or_mime_option_args() {
+        assert_eq!(
+            normalize_predicate_expr(
+                "extensionFromNameOrMime(Some(\"report.csv\"), Some(\"text/plain\"))"
+            ),
+            "extensionfromnameormime(\"report.csv\",\"text/plain\")"
+        );
+        assert_eq!(
+            normalize_predicate_expr(
+                "extensionFromNameOrMime(None, Some(\"application/json\"))"
+            ),
+            "extensionfromnameormime(none,\"application/json\")"
         );
     }
 
@@ -2242,6 +2356,34 @@ mod tests {
             rhs: "\"suma\"".to_string(),
         };
         assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground, &derived));
+    }
+
+    #[test]
+    fn predicate_atom_equivalence_allows_result_prefix_and_count_alias() {
+        let ground = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "result.file.storageuri".to_string(),
+            rhs: "\"/tmp/x\"".to_string(),
+        };
+        let derived = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "file.storageuri".to_string(),
+            rhs: "\"/tmp/x\"".to_string(),
+        };
+        assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground, &derived));
+
+        let ground2 = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "engine.getconversationstore().getmessagecount(conversation.conversationid)"
+                .to_string(),
+            rhs: "2".to_string(),
+        };
+        let derived2 = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "count".to_string(),
+            rhs: "2".to_string(),
+        };
+        assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground2, &derived2));
     }
 
     #[test]
