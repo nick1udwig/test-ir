@@ -507,6 +507,32 @@ fn compare_predicates(
             continue;
         }
 
+        if let Some((d_idx, (d_atom, d_pred))) = derived_canonical
+            .iter()
+            .enumerate()
+            .find(|(idx, (d_atom, _))| {
+                !derived_used[*idx] && predicates_same_shape_value_diff(g_atom, d_atom)
+            })
+        {
+            ground_used[g_idx] = true;
+            derived_used[d_idx] = true;
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: "TI1004".to_string(),
+                message: format!("predicate value mismatch for {}", ground.key),
+                ground_span: Some(g_pred.span.clone()),
+                derived_span: Some(d_pred.span.clone()),
+                notes: vec![
+                    format!("ground predicate: {:?}", g_atom),
+                    format!("derived predicate: {:?}", d_atom),
+                ],
+                help: Some(
+                    "align derived predicate value with ground_truth expectation".to_string(),
+                ),
+            });
+            continue;
+        }
+
         diagnostics.push(Diagnostic {
             severity: Severity::Error,
             code: "TI1001".to_string(),
@@ -606,6 +632,26 @@ fn is_redundant_derived_presence_predicate(
 
 fn is_ignorable_presence_scaffold(atom: &PredicateAtom) -> bool {
     atom.kind == "is_present" && (atom.lhs == "conversation" || atom.lhs == "rawmessage")
+}
+
+fn predicates_same_shape_value_diff(ground: &PredicateAtom, derived: &PredicateAtom) -> bool {
+    if ground.kind != derived.kind {
+        return false;
+    }
+    if ground.rhs == derived.rhs {
+        return false;
+    }
+    let lhs_probe_ground = PredicateAtom {
+        kind: ground.kind.clone(),
+        lhs: ground.lhs.clone(),
+        rhs: String::new(),
+    };
+    let lhs_probe_derived = PredicateAtom {
+        kind: derived.kind.clone(),
+        lhs: derived.lhs.clone(),
+        rhs: String::new(),
+    };
+    predicate_atoms_equivalent_with_call_arg_flex(&lhs_probe_ground, &lhs_probe_derived)
 }
 
 fn is_redundant_derived_object_field_predicate(
@@ -2641,6 +2687,7 @@ mod tests {
         expand_object_literal_eq_predicate,
         is_ignorable_counter_setup,
         is_ignorable_presence_scaffold,
+        predicates_same_shape_value_diff,
         is_redundant_contains_with_regex,
         is_redundant_derived_object_field_predicate,
         is_redundant_derived_presence_predicate, is_redundant_ground_presence_predicate,
@@ -3036,6 +3083,36 @@ mod tests {
         })];
         let atoms = vec![(derived_predicates[0].atom.clone(), &derived_predicates[0])];
         assert!(!is_redundant_contains_with_regex(0, &atoms[0].0, &atoms));
+    }
+
+    #[test]
+    fn predicates_same_shape_value_diff_detects_rhs_mismatch() {
+        let ground = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "sanitizefts5query(\"tok:tok\")".to_string(),
+            rhs: "tok:tok\"\"tok".to_string(),
+        };
+        let derived = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "sanitizefts5query(\"tok:tok\")".to_string(),
+            rhs: "tok:tok".to_string(),
+        };
+        assert!(predicates_same_shape_value_diff(&ground, &derived));
+    }
+
+    #[test]
+    fn predicates_same_shape_value_diff_requires_same_kind_and_lhs() {
+        let ground = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "expandcalls.len()".to_string(),
+            rhs: "1".to_string(),
+        };
+        let derived = PredicateAtom {
+            kind: "gte".to_string(),
+            lhs: "expandcalls.len()".to_string(),
+            rhs: "1".to_string(),
+        };
+        assert!(!predicates_same_shape_value_diff(&ground, &derived));
     }
 
     #[test]
