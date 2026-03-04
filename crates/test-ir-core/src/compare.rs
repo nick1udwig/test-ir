@@ -1039,6 +1039,8 @@ fn lhs_equivalent_with_result_prefix(a: &str, b: &str) -> bool {
 fn lhs_equivalent_count_alias(a: &str, b: &str) -> bool {
     (a == "count" && b.contains("getmessagecount("))
         || (b == "count" && a.contains("getmessagecount("))
+        || (a == "written" && b.starts_with("readfilesync("))
+        || (b == "written" && a.starts_with("readfilesync("))
 }
 
 fn normalize_predicate_expr(input: &str) -> String {
@@ -1622,6 +1624,14 @@ fn canonicalize_interpolated_string_expr(input: &str) -> Option<String> {
     }
     let re_format = Regex::new(r#"^format!\("([^"]*)\{\}([^"]*)",(.+)\)$"#).expect("regex");
     if let Some(caps) = re_format.captures(input) {
+        let prefix = caps.get(1)?.as_str();
+        let suffix = caps.get(2)?.as_str();
+        let arg = caps.get(3)?.as_str().trim();
+        return Some(format!("fmt({prefix}|{arg}|{suffix})"));
+    }
+    let re_format_escaped =
+        Regex::new(r#"^format!\(\\"([^\\"]*)\{\}([^\\"]*)\\",(.+)\)$"#).expect("regex");
+    if let Some(caps) = re_format_escaped.captures(input) {
         let prefix = caps.get(1)?.as_str();
         let suffix = caps.get(2)?.as_str();
         let arg = caps.get(3)?.as_str().trim();
@@ -2211,6 +2221,10 @@ mod tests {
             normalize_predicate_expr("format!(\"turn0{}\", \"x\".repeat(396))"),
             "fmt(turn0|\"x\".repeat(396)|)"
         );
+        assert_eq!(
+            normalize_predicate_expr("format!(\\\".openclaw/lcm-files/{}/\\\",conversation.conversationid)"),
+            "fmt(.openclaw/lcm-files/|conversation.conversationid|/)"
+        );
     }
 
     #[test]
@@ -2630,6 +2644,21 @@ mod tests {
             kind: "neq".to_string(),
             lhs: "expandcalls.len()".to_string(),
             rhs: "0".to_string(),
+        };
+        assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground, &derived));
+    }
+
+    #[test]
+    fn predicate_atom_equivalence_allows_written_vs_readfilesync_alias() {
+        let ground = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "readfilesync(storedfile.storageuri,\"utf8\")".to_string(),
+            rhs: "filetext".to_string(),
+        };
+        let derived = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "written".to_string(),
+            rhs: "filetext".to_string(),
         };
         assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground, &derived));
     }
