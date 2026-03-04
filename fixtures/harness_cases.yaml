@@ -1,0 +1,65 @@
+version: 1
+cases:
+  - id: add_pass_ts_ground
+    description: "Stateless arithmetic is equivalent (TS ground_truth, Rust derived)."
+    expected_outcome: pass
+    ground_lang: ts-vitest
+    derived_lang: rust-test
+    ground_root: fixtures/cases/add_pass_ts_ground/ground_truth
+    derived_root: fixtures/cases/add_pass_ts_ground/derived
+
+  - id: add_fail_ts_ground
+    description: "Stateless arithmetic differs (TS ground_truth, Rust derived)."
+    expected_outcome: fail
+    ground_lang: ts-vitest
+    derived_lang: rust-test
+    ground_root: fixtures/cases/add_fail_ts_ground/ground_truth
+    derived_root: fixtures/cases/add_fail_ts_ground/derived
+
+  - id: add_pass_rust_ground
+    description: "Stateless arithmetic is equivalent (Rust ground_truth, TS derived)."
+    expected_outcome: pass
+    ground_lang: rust-test
+    derived_lang: ts-vitest
+    ground_root: fixtures/cases/add_pass_rust_ground/ground_truth
+    derived_root: fixtures/cases/add_pass_rust_ground/derived
+
+  - id: add_fail_rust_ground
+    description: "Stateless arithmetic differs (Rust ground_truth, TS derived)."
+    expected_outcome: fail
+    ground_lang: rust-test
+    derived_lang: ts-vitest
+    ground_root: fixtures/cases/add_fail_rust_ground/ground_truth
+    derived_root: fixtures/cases/add_fail_rust_ground/derived
+
+  - id: counter_pass_ts_ground
+    description: "Stateful counter behavior is equivalent (TS ground_truth, Rust derived)."
+    expected_outcome: pass
+    ground_lang: ts-vitest
+    derived_lang: rust-test
+    ground_root: fixtures/cases/counter_pass_ts_ground/ground_truth
+    derived_root: fixtures/cases/counter_pass_ts_ground/derived
+
+  - id: counter_fail_ts_ground
+    description: "Stateful counter behavior differs (TS ground_truth, Rust derived)."
+    expected_outcome: fail
+    ground_lang: ts-vitest
+    derived_lang: rust-test
+    ground_root: fixtures/cases/counter_fail_ts_ground/ground_truth
+    derived_root: fixtures/cases/counter_fail_ts_ground/derived
+
+  - id: counter_pass_rust_ground
+    description: "Stateful counter behavior is equivalent (Rust ground_truth, TS derived)."
+    expected_outcome: pass
+    ground_lang: rust-test
+    derived_lang: ts-vitest
+    ground_root: fixtures/cases/counter_pass_rust_ground/ground_truth
+    derived_root: fixtures/cases/counter_pass_rust_ground/derived
+
+  - id: counter_fail_rust_ground
+    description: "Stateful counter behavior differs (Rust ground_truth, TS derived)."
+    expected_outcome: fail
+    ground_lang: rust-test
+    derived_lang: ts-vitest
+    ground_root: fixtures/cases/counter_fail_rust_ground/ground_truth
+    derived_root: fixtures/cases/counter_fail_rust_ground/derived
