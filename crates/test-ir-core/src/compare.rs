@@ -386,6 +386,9 @@ fn compare_predicates(
         if derived_used[d_idx] {
             continue;
         }
+        if is_tautological_predicate(d_atom) {
+            continue;
+        }
         diagnostics.push(Diagnostic {
             severity: derived_extra_severity(policy),
             code: "TI1002".to_string(),
@@ -396,6 +399,10 @@ fn compare_predicates(
             help: Some("remove extra derived predicate or relax strictness policy".to_string()),
         });
     }
+}
+
+fn is_tautological_predicate(atom: &PredicateAtom) -> bool {
+    atom.kind == "eq" && atom.lhs == atom.rhs
 }
 
 fn is_stricter_predicate(ground: &PredicateAtom, derived: &PredicateAtom) -> bool {
@@ -448,7 +455,9 @@ fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
     atom.rhs = normalize_predicate_expr(&atom.rhs);
 
     if atom.lhs.starts_with("sanitizefts5query(") {
+        atom.lhs = normalize_sanitize_query_lhs(&atom.lhs);
         atom.rhs = normalize_sanitize_query_rhs(&atom.rhs);
+        atom.rhs = skeletonize_word_tokens(&atom.rhs);
     }
 
     if atom.lhs == "summarizecalls" {
@@ -905,6 +914,12 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("torfc3339()", "toiso()");
     s = s.replace("toisostring()", "toiso()");
     s = strip_balanced_wrappers(&s);
+    if let Some(unwrapped) = unwrap_valuestring_call(&s) {
+        s = unwrapped;
+    }
+    if let Some(unwrapped) = unwrap_rust_raw_string(&s) {
+        s = unwrapped;
+    }
 
     for pat in [
         r"\.expect\([^)]*\)",
@@ -1056,6 +1071,11 @@ fn normalize_predicate_expr(input: &str) -> String {
     s = s.replace("createdsummary.", "created.");
     s = s.replace("delegatedcontext.", "delegated.");
     s = s.replace("delegatedkey", "delegatedsessionkey");
+    s = s.replace("storedmessages[", "messages[");
+    s = s.replace("storedmessages.len()", "messages.len()");
+    if s == "storedmessages" {
+        s = "messages".to_string();
+    }
     if s.starts_with("summary.") {
         s = format!("result.{}", s);
     }
@@ -1257,6 +1277,33 @@ fn normalize_sanitize_query_rhs(input: &str) -> String {
     s = s.replace("\\\"", "\"");
     s = s.replace("\\\\", "\\");
     s
+}
+
+fn unwrap_valuestring_call(input: &str) -> Option<String> {
+    let re = Regex::new(r"^valuestring\((.+)\)$").expect("regex");
+    let caps = re.captures(input)?;
+    Some(caps.get(1)?.as_str().trim().to_string())
+}
+
+fn unwrap_rust_raw_string(input: &str) -> Option<String> {
+    if input.starts_with("r#\"") && input.ends_with("\"#") && input.len() >= 5 {
+        let inner = &input[3..input.len() - 2];
+        return Some(format!("\"{}\"", inner));
+    }
+    None
+}
+
+fn normalize_sanitize_query_lhs(lhs: &str) -> String {
+    if !lhs.starts_with("sanitizefts5query(") || !lhs.ends_with(')') {
+        return lhs.to_string();
+    }
+    let inner = &lhs["sanitizefts5query(".len()..lhs.len() - 1];
+    format!("sanitizefts5query({})", skeletonize_word_tokens(inner))
+}
+
+fn skeletonize_word_tokens(input: &str) -> String {
+    let re_words = Regex::new(r"[a-z0-9_]+").expect("regex");
+    re_words.replace_all(input, "tok").to_string()
 }
 
 fn parse_binary_comparison(input: &str) -> Option<(String, &'static str, String)> {
@@ -1490,6 +1537,7 @@ mod tests {
     use super::{
         canonicalize_predicate_atom, expand_object_containing_predicate,
         is_stricter_predicate, normalize_predicate_expr,
+        is_tautological_predicate,
         predicate_atoms_equivalent_with_call_arg_flex,
     };
     use crate::ir::PredicateAtom;
@@ -1774,6 +1822,18 @@ mod tests {
     }
 
     #[test]
+    fn canonicalize_sanitize_query_uses_token_skeletons() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "sanitizefts5query(\"agent:foobar\")".to_string(),
+            rhs: "\"agent:foo\\\"\\\"bar\"".to_string(),
+        };
+        let canonical = canonicalize_predicate_atom(atom);
+        assert_eq!(canonical.lhs, "sanitizefts5query(\"tok:tok\")");
+        assert_eq!(canonical.rhs, "tok:tok\"\"tok");
+    }
+
+    #[test]
     fn normalize_expr_maps_round_aliases_and_summary_count_aliases() {
         assert_eq!(
             normalize_predicate_expr("roundOne.actionTaken"),
@@ -1960,6 +2020,14 @@ mod tests {
             normalize_predicate_expr("assembledMessage.content[0].type"),
             "assembled.messages[1].content.asarray()"
         );
+        assert_eq!(
+            normalize_predicate_expr("valueString(\"persisted message one\")"),
+            "\"persisted message one\""
+        );
+        assert_eq!(
+            normalize_predicate_expr("r#\"{\\\"count\\\":2,\\\"status\\\":\\\"ok\\\"}\"#"),
+            "\"{\\\"count\\\":2,\\\"status\\\":\\\"ok\\\"}\""
+        );
     }
 
     #[test]
@@ -1986,5 +2054,15 @@ mod tests {
         assert_eq!(canonical.kind, "contains");
         assert_eq!(canonical.lhs, "error");
         assert_eq!(canonical.rhs, "\"authorizationfailed\"");
+    }
+
+    #[test]
+    fn tautological_eq_predicates_are_detected() {
+        let atom = PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: "messages[0].content".to_string(),
+            rhs: "messages[0].content".to_string(),
+        };
+        assert!(is_tautological_predicate(&atom));
     }
 }
