@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::Result;
+use regex::Regex;
 
 use crate::diagnostics::{Diagnostic, Severity};
 use crate::ir::{NormalizedTestCase, PredicateAtom, SuiteIr};
-use crate::plugins::{compile_suite, PluginId};
+use crate::plugins::{canonicalize_key_for_match, compile_suite, PluginId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DerivedStricterMode {
@@ -73,15 +74,45 @@ pub fn compare(input: &CompareInput) -> Result<CompareReport> {
     let ground_map = build_case_map(&ground, "ground_truth", &mut diagnostics);
     let derived_map = build_case_map(&derived, "derived", &mut diagnostics);
 
-    let ground_keys: HashSet<&String> = ground_map.keys().collect();
-    let derived_keys: HashSet<&String> = derived_map.keys().collect();
+    let ground_keys: HashSet<String> = ground_map.keys().cloned().collect();
+    let derived_keys: HashSet<String> = derived_map.keys().cloned().collect();
 
-    for missing in ground_keys.difference(&derived_keys) {
-        let g = ground_map.get(*missing).expect("exists");
+    let mut paired: Vec<(&NormalizedTestCase, &NormalizedTestCase)> = Vec::new();
+    let mut exact_keys: Vec<String> = ground_keys.intersection(&derived_keys).cloned().collect();
+    exact_keys.sort();
+    for key in &exact_keys {
+        let g = ground_map.get(key).expect("exists");
+        let d = derived_map.get(key).expect("exists");
+        paired.push((g, d));
+    }
+
+    let mut ground_unmatched: Vec<&NormalizedTestCase> = ground_keys
+        .difference(&derived_keys)
+        .filter_map(|k| ground_map.get(k))
+        .copied()
+        .collect();
+    let mut derived_unmatched: Vec<&NormalizedTestCase> = derived_keys
+        .difference(&ground_keys)
+        .filter_map(|k| derived_map.get(k))
+        .copied()
+        .collect();
+
+    let fuzzy_pairs = fuzzy_pair_unmatched(&ground_unmatched, &derived_unmatched);
+    if !fuzzy_pairs.is_empty() {
+        let matched_ground: HashSet<String> =
+            fuzzy_pairs.iter().map(|(g, _)| g.key.clone()).collect();
+        let matched_derived: HashSet<String> =
+            fuzzy_pairs.iter().map(|(_, d)| d.key.clone()).collect();
+        ground_unmatched.retain(|g| !matched_ground.contains(&g.key));
+        derived_unmatched.retain(|d| !matched_derived.contains(&d.key));
+        paired.extend(fuzzy_pairs);
+    }
+
+    for g in &ground_unmatched {
         diagnostics.push(Diagnostic {
             severity: Severity::Error,
             code: "TI3001".to_string(),
-            message: format!("test missing in derived: {}", missing),
+            message: format!("test missing in derived: {}", g.key),
             ground_span: Some(g.source_span.clone()),
             derived_span: None,
             notes: vec!["ground_truth has a test with no derived counterpart".to_string()],
@@ -89,12 +120,11 @@ pub fn compare(input: &CompareInput) -> Result<CompareReport> {
         });
     }
 
-    for extra in derived_keys.difference(&ground_keys) {
-        let d = derived_map.get(*extra).expect("exists");
+    for d in &derived_unmatched {
         diagnostics.push(Diagnostic {
             severity: derived_extra_severity(input.policy),
             code: "TI3002".to_string(),
-            message: format!("extra test in derived: {}", extra),
+            message: format!("extra test in derived: {}", d.key),
             ground_span: None,
             derived_span: Some(d.source_span.clone()),
             notes: vec!["derived has a test with no ground_truth counterpart".to_string()],
@@ -102,11 +132,7 @@ pub fn compare(input: &CompareInput) -> Result<CompareReport> {
         });
     }
 
-    let mut keys: Vec<&String> = ground_keys.intersection(&derived_keys).copied().collect();
-    keys.sort();
-    for key in keys {
-        let g = ground_map.get(key).expect("exists");
-        let d = derived_map.get(key).expect("exists");
+    for (g, d) in paired {
         compare_setup(g, d, input.policy, &mut diagnostics);
         compare_predicates(g, d, input.policy, &mut diagnostics);
     }
@@ -168,11 +194,15 @@ fn build_case_map<'a>(
 ) -> BTreeMap<String, &'a NormalizedTestCase> {
     let mut map = BTreeMap::new();
     for test in &suite.tests {
-        if let Some(existing) = map.insert(test.key.clone(), test) {
+        let canonical_key = canonicalize_key_for_match(&test.key);
+        if let Some(existing) = map.insert(canonical_key.clone(), test) {
             diagnostics.push(Diagnostic {
                 severity: Severity::Error,
                 code: "TI0002".to_string(),
-                message: format!("normalized key collision in {}: {}", side, test.key),
+                message: format!(
+                    "normalized key collision in {}: {} (canonical: {})",
+                    side, test.key, canonical_key
+                ),
                 ground_span: if side == "ground_truth" {
                     Some(existing.source_span.clone())
                 } else {
@@ -257,11 +287,17 @@ fn compare_predicates(
 ) {
     let mut ground_counts: HashMap<PredicateAtom, Vec<_>> = HashMap::new();
     for p in &ground.predicates {
-        ground_counts.entry(p.atom.clone()).or_default().push(p);
+        ground_counts
+            .entry(canonicalize_predicate_atom(p.atom.clone()))
+            .or_default()
+            .push(p);
     }
     let mut derived_counts: HashMap<PredicateAtom, Vec<_>> = HashMap::new();
     for p in &derived.predicates {
-        derived_counts.entry(p.atom.clone()).or_default().push(p);
+        derived_counts
+            .entry(canonicalize_predicate_atom(p.atom.clone()))
+            .or_default()
+            .push(p);
     }
 
     for (atom, g_list) in &ground_counts {
@@ -304,4 +340,178 @@ fn derived_extra_severity(policy: ComparePolicy) -> Severity {
         DerivedStricterMode::Error => Severity::Error,
         DerivedStricterMode::Warning => Severity::Warning,
     }
+}
+
+fn canonicalize_predicate_atom(mut atom: PredicateAtom) -> PredicateAtom {
+    atom.lhs = normalize_predicate_expr(&atom.lhs);
+    atom.rhs = normalize_predicate_expr(&atom.rhs);
+
+    if let Some((container, needle)) = parse_contains_call(&atom.lhs) {
+        let rhs = atom.rhs.as_str();
+        if atom.kind == "eq" && rhs == "true" {
+            atom.kind = "contains".to_string();
+            atom.lhs = container;
+            atom.rhs = needle;
+        } else if atom.kind == "eq" && rhs == "false" {
+            atom.kind = "not_contains".to_string();
+            atom.lhs = container;
+            atom.rhs = needle;
+        } else if atom.kind == "neq" && rhs == "true" {
+            atom.kind = "not_contains".to_string();
+            atom.lhs = container;
+            atom.rhs = needle;
+        } else if atom.kind == "neq" && rhs == "false" {
+            atom.kind = "contains".to_string();
+            atom.lhs = container;
+            atom.rhs = needle;
+        }
+    }
+
+    if atom.kind == "eq" && is_absent_literal(&atom.rhs) {
+        atom.kind = "is_absent".to_string();
+        atom.rhs.clear();
+    } else if atom.kind == "neq" && is_absent_literal(&atom.rhs) {
+        atom.kind = "is_present".to_string();
+        atom.rhs.clear();
+    }
+    atom
+}
+
+fn normalize_predicate_expr(input: &str) -> String {
+    let mut s = input.to_ascii_lowercase();
+    s = s.replace("await", "");
+    s = s.replace("::", "");
+    s = s.replace('_', "");
+    s = s.replace('&', "");
+    s = s.replace(".length", ".len()");
+    s = s.replace(".isempty()", ".len()==0");
+    s = s.replace(".is_empty()", ".len()==0");
+    s = s.replace("vec![", "[");
+
+    for pat in [
+        r"\.expect\([^)]*\)",
+        r"\.unwrap_or_default\(\)",
+        r"\.unwrapordefault\(\)",
+        r"\.unwrap\(\)",
+        r"\.lock\(\)",
+        r"\.as_deref\(\)",
+        r"\.asderef\(\)",
+        r"\.as_ref\(\)",
+        r"\.clone\(\)",
+        r"::\<[^>]*\>",
+        r"collect\([^)]*\)",
+    ] {
+        let re = Regex::new(pat).expect("valid regex");
+        s = re.replace_all(&s, "").to_string();
+    }
+    s
+}
+
+fn is_absent_literal(input: &str) -> bool {
+    matches!(input, "none" | "null" | "undefined")
+}
+
+fn parse_contains_call(lhs: &str) -> Option<(String, String)> {
+    let re = Regex::new(r#"^(.+)\.contains\((.+)\)$"#).expect("valid regex");
+    let caps = re.captures(lhs)?;
+    let container = caps.get(1)?.as_str().trim().to_string();
+    let needle = caps.get(2)?.as_str().trim().to_string();
+    Some((container, needle))
+}
+
+fn fuzzy_pair_unmatched<'a>(
+    ground: &[&'a NormalizedTestCase],
+    derived: &[&'a NormalizedTestCase],
+) -> Vec<(&'a NormalizedTestCase, &'a NormalizedTestCase)> {
+    let mut candidates = Vec::new();
+    for g in ground {
+        for d in derived {
+            if file_stem(&g.key) != file_stem(&d.key) {
+                continue;
+            }
+            let token_score = dice_similarity(
+                &normalize_name_tokens(&g.normalized_name),
+                &normalize_name_tokens(&d.normalized_name),
+            );
+            let char_score = char_bigram_dice(&g.normalized_name, &d.normalized_name);
+            let score = token_score.max(char_score);
+            if score >= 0.50 {
+                candidates.push((score, *g, *d));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut used_ground: HashSet<String> = HashSet::new();
+    let mut used_derived: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for (_score, g, d) in candidates {
+        if used_ground.contains(&g.key) || used_derived.contains(&d.key) {
+            continue;
+        }
+        used_ground.insert(g.key.clone());
+        used_derived.insert(d.key.clone());
+        out.push((g, d));
+    }
+    out
+}
+
+fn file_stem(key: &str) -> &str {
+    key.split_once("::").map_or("", |(f, _)| f)
+}
+
+fn normalize_name_tokens(name: &str) -> Vec<String> {
+    name.split('_')
+        .filter(|t| !t.is_empty())
+        .map(|t| match t {
+            "zero" => "0".to_string(),
+            "one" => "1".to_string(),
+            "two" => "2".to_string(),
+            "three" => "3".to_string(),
+            "four" => "4".to_string(),
+            "five" => "5".to_string(),
+            "six" => "6".to_string(),
+            "seven" => "7".to_string(),
+            "eight" => "8".to_string(),
+            "nine" => "9".to_string(),
+            "ten" => "10".to_string(),
+            _ => t.to_string(),
+        })
+        .collect()
+}
+
+fn dice_similarity(a: &[String], b: &[String]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let a_set: HashSet<&str> = a.iter().map(String::as_str).collect();
+    let b_set: HashSet<&str> = b.iter().map(String::as_str).collect();
+    let overlap = a_set.intersection(&b_set).count() as f64;
+    (2.0 * overlap) / ((a_set.len() + b_set.len()) as f64)
+}
+
+fn char_bigram_dice(a: &str, b: &str) -> f64 {
+    let a_norm: String = a.chars().filter(|c| *c != '_').collect();
+    let b_norm: String = b.chars().filter(|c| *c != '_').collect();
+    let a_bigrams = bigrams(&a_norm);
+    let b_bigrams = bigrams(&b_norm);
+    if a_bigrams.is_empty() || b_bigrams.is_empty() {
+        return 0.0;
+    }
+    let a_set: HashSet<&str> = a_bigrams.iter().map(String::as_str).collect();
+    let b_set: HashSet<&str> = b_bigrams.iter().map(String::as_str).collect();
+    let overlap = a_set.intersection(&b_set).count() as f64;
+    (2.0 * overlap) / ((a_set.len() + b_set.len()) as f64)
+}
+
+fn bigrams(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(chars.len() - 1);
+    for i in 0..(chars.len() - 1) {
+        out.push(format!("{}{}", chars[i], chars[i + 1]));
+    }
+    out
 }

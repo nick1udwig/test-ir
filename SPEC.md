@@ -1,8 +1,13 @@
-# Test IR Equivalence Spec (v1)
+# Test IR Equivalence Spec (v1.1)
 
-Status: Draft v1  
+Status: Draft v1.1  
 Audience: implementers of `test-ir` core and language plugins  
 Primary use case: compare `ground_truth` tests vs `derived` tests and emit actionable diagnostics for iteration loops.
+
+## 0. Revision History
+
+1. `v1.0`: Initial draft with architecture, IR concepts, comparator semantics, and future setup options.
+2. `v1.1`: Adds normative sections for conformance profile, normalization contract, severity matrix, diagnostic code catalog, and harness manifest schema.
 
 ## 1. Goals
 
@@ -341,3 +346,115 @@ Tradeoffs:
 4. Implement test matching + mismatch classification.
 5. Implement rustc-style diagnostics.
 6. Add policy flag `--derived-stricter`.
+
+## 18. Conformance Profile (v1.1)
+
+This section defines what MUST be supported for an implementation to claim `v1.1` conformance.
+
+Core requirements:
+
+1. Bidirectional comparison with explicit `ground_truth` and `derived` labels.
+2. Static-only analysis (no runtime execution required).
+3. Setup action sequence comparison (ordered).
+4. Predicate set comparison.
+5. Rustc-style plain text diagnostics with stable error codes.
+
+Plugin requirements:
+
+1. `ts-vitest` plugin MUST support:
+1. test discovery in `*.test.ts` and `*.spec.ts`
+2. extraction of `it(...)` / `test(...)` blocks
+3. equality predicates from `toBe` and `toEqual`
+4. simple setup writes/increments used in v1 fixture harness
+2. `rust-test` plugin MUST support:
+1. test discovery in `*.rs`
+2. extraction of `#[test] fn ...`
+3. equality predicates from `assert_eq!`
+4. simple setup writes/increments used in v1 fixture harness
+3. Required semantics beyond supported profile MUST produce hard errors (no silent fallback).
+
+## 19. Normalization Contract (v1.1)
+
+Name normalization:
+
+1. Lowercase all alphanumeric tokens.
+2. Normalize camel/snake/kebab/space/punctuation separators to `_`.
+3. Collapse repeated separators.
+4. Trim leading/trailing separators.
+
+Expression normalization (minimum):
+
+1. Remove insignificant whitespace.
+2. Preserve operator and literal tokens.
+3. Preserve property access as-is (for example `counter.value`).
+4. No algebraic rewrites in v1.1 (for example no commutativity transforms).
+
+Setup action normalization (minimum):
+
+1. Kind + target + normalized value define setup identity.
+2. Setup sequence order is significant.
+
+## 20. Severity Matrix (v1.1)
+
+| Mismatch class | `--derived-stricter error` | `--derived-stricter warning` |
+|---|---|---|
+| Missing test in derived | error | error |
+| Extra test in derived | error | warning |
+| Missing setup action in derived | error | error |
+| Extra setup action in derived | error | warning |
+| Missing predicate in derived | error | error |
+| Extra predicate in derived | error | warning |
+| Shape mismatch (non-equivalent semantics) | error | error unless classified as strict-derived-only |
+| Unsupported construct | hard error | hard error |
+
+Exit semantics:
+
+1. Any `error` or `hard error` => `FAIL`.
+2. No errors and at least one warning => `PASS_WITH_WARNINGS`.
+3. No errors/warnings => `PASS`.
+
+## 21. Diagnostic Code Catalog (v1.1)
+
+Reserved code ranges:
+
+1. `TI0xxx`: framework and normalization errors.
+2. `TI1xxx`: predicate equivalence errors.
+3. `TI2xxx`: setup equivalence errors.
+4. `TI3xxx`: test pairing and membership errors.
+
+Known codes (minimum set in v1.1):
+
+1. `TI0002`: normalized key collision.
+2. `TI1001`: predicate missing in derived.
+3. `TI1002`: extra predicate in derived.
+4. `TI2001`: setup action mismatch at aligned position.
+5. `TI2002`: setup action missing in derived.
+6. `TI2003`: extra setup action in derived.
+7. `TI3001`: test missing in derived.
+8. `TI3002`: extra test in derived.
+
+## 22. Harness Manifest Schema (v1.1)
+
+`harness_cases.yaml` is normative for fixture-driven validation.
+
+Required top-level fields:
+
+1. `version: <u32>`
+2. `cases: [case]`
+
+Required case fields:
+
+1. `id: string`
+2. `description: string`
+3. `expected_outcome: "pass" | "fail"`
+4. `ground_lang: plugin_id`
+5. `derived_lang: plugin_id`
+6. `ground_root: path`
+7. `derived_root: path`
+
+Path resolution:
+
+1. Absolute paths are used directly.
+2. Relative paths may resolve from current working directory.
+3. If not found, relative paths may resolve from manifest directory.
+4. If still not found, resolver may try one parent directory above manifest (for repo-relative manifests).

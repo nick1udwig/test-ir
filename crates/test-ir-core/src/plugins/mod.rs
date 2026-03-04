@@ -45,21 +45,14 @@ impl FromStr for PluginId {
 pub fn normalize_name(input: &str) -> String {
     let mut out = String::new();
     let mut prev_is_sep = true;
-    let mut prev_is_lower_or_digit = false;
 
     for ch in input.chars() {
         if ch.is_ascii_alphanumeric() {
-            let is_upper = ch.is_ascii_uppercase();
-            if is_upper && prev_is_lower_or_digit && !prev_is_sep {
-                out.push('_');
-            }
             out.push(ch.to_ascii_lowercase());
             prev_is_sep = false;
-            prev_is_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
         } else if !prev_is_sep {
             out.push('_');
             prev_is_sep = true;
-            prev_is_lower_or_digit = false;
         }
     }
 
@@ -71,6 +64,36 @@ pub fn normalize_name(input: &str) -> String {
     }
 
     out
+}
+
+pub fn canonicalize_key_for_match(input: &str) -> String {
+    let mut tokens: Vec<String> = input
+        .split('_')
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect();
+
+    for token in &mut tokens {
+        let mapped = match token.as_str() {
+            "zero" => "0",
+            "one" => "1",
+            "two" => "2",
+            "three" => "3",
+            "four" => "4",
+            "five" => "5",
+            "six" => "6",
+            "seven" => "7",
+            "eight" => "8",
+            "nine" => "9",
+            "ten" => "10",
+            _ => "",
+        };
+        if !mapped.is_empty() {
+            *token = mapped.to_string();
+        }
+    }
+
+    tokens.concat()
 }
 
 pub fn compile_suite(plugin_id: PluginId, root: &Path) -> Result<SuiteIr> {

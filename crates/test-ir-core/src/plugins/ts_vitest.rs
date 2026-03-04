@@ -175,21 +175,119 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
 
 fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> Vec<Predicate> {
     let mut out = Vec::new();
-    let to_be =
-        Regex::new(r#"expect\s*\(([^)]*?)\)\s*\.(?:toBe|toEqual)\s*\(([^)]*?)\)"#).expect("regex");
+    let mut cursor = 0usize;
+    while let Some(found) = body[cursor..].find("expect(") {
+        let start = cursor + found;
+        let open = start + "expect".len();
+        if body.as_bytes().get(open).copied() != Some(b'(') {
+            cursor = start + 1;
+            continue;
+        }
+        let Some(expect_close) = find_matching_paren(body, open) else {
+            cursor = start + 1;
+            continue;
+        };
+        let lhs_raw = &body[open + 1..expect_close];
+        let lhs = normalize_expr(lhs_raw);
 
-    for cap in to_be.captures_iter(body) {
-        let Some(m) = cap.get(0) else { continue };
-        let lhs = normalize_expr(&cap[1]);
-        let rhs = normalize_expr(&cap[2]);
+        let mut chain = skip_ws(body, expect_close + 1);
+        let mut is_not = false;
+        if body.get(chain..).unwrap_or_default().starts_with(".not") {
+            is_not = true;
+            chain += 4;
+        }
+        chain = skip_ws(body, chain);
+        if body.as_bytes().get(chain).copied() != Some(b'.') {
+            cursor = expect_close + 1;
+            continue;
+        }
+        chain += 1;
+        let matcher_start = chain;
+        while let Some(b) = body.as_bytes().get(chain) {
+            if (*b as char).is_ascii_alphanumeric() {
+                chain += 1;
+            } else {
+                break;
+            }
+        }
+        if matcher_start == chain {
+            cursor = expect_close + 1;
+            continue;
+        }
+        let matcher = &body[matcher_start..chain];
+        chain = skip_ws(body, chain);
+
+        let mut lhs_final = lhs.clone();
+        let (kind, rhs, end_cursor) = match matcher {
+            "toBe"
+            | "toEqual"
+            | "toContain"
+            | "toMatch"
+            | "toHaveLength"
+            | "toBeLessThan"
+            | "toBeLessThanOrEqual"
+            | "toBeGreaterThan"
+            | "toBeGreaterThanOrEqual" => {
+                if body.as_bytes().get(chain).copied() != Some(b'(') {
+                    cursor = expect_close + 1;
+                    continue;
+                }
+                let Some(arg_close) = find_matching_paren(body, chain) else {
+                    cursor = expect_close + 1;
+                    continue;
+                };
+                let args = &body[chain + 1..arg_close];
+                let arg = first_argument(args);
+                let kind = match (matcher, is_not) {
+                    ("toContain", true) => "not_contains",
+                    ("toContain", false) => "contains",
+                    ("toMatch", true) => "not_matches",
+                    ("toMatch", false) => "matches_regex",
+                    ("toHaveLength", true) => "neq",
+                    ("toHaveLength", false) => "eq",
+                    ("toBeLessThan", false) => "lt",
+                    ("toBeLessThanOrEqual", false) => "lte",
+                    ("toBeGreaterThan", false) => "gt",
+                    ("toBeGreaterThanOrEqual", false) => "gte",
+                    ("toBeLessThan", true) => "gte",
+                    ("toBeLessThanOrEqual", true) => "gt",
+                    ("toBeGreaterThan", true) => "lte",
+                    ("toBeGreaterThanOrEqual", true) => "lt",
+                    (_, true) => "neq",
+                    (_, false) => "eq",
+                };
+                if matcher == "toHaveLength" {
+                    lhs_final = format!("{}.len()", lhs);
+                }
+                (kind.to_string(), normalize_expr(arg), arg_close + 1)
+            }
+            "toBeDefined" | "toBeUndefined" | "toBeNull" => {
+                let kind = match (matcher, is_not) {
+                    ("toBeDefined", false) => "is_present",
+                    ("toBeDefined", true) => "is_absent",
+                    ("toBeUndefined", false) => "is_absent",
+                    ("toBeUndefined", true) => "is_present",
+                    ("toBeNull", false) => "is_absent",
+                    ("toBeNull", true) => "is_present",
+                    _ => "unknown",
+                };
+                (kind.to_string(), String::new(), chain)
+            }
+            _ => {
+                cursor = expect_close + 1;
+                continue;
+            }
+        };
+
         out.push(Predicate {
             atom: PredicateAtom {
-                kind: "eq".to_string(),
-                lhs,
+                kind,
+                lhs: lhs_final,
                 rhs,
             },
-            span: span_from_offset(file, src, body_offset + m.start()),
+            span: span_from_offset(file, src, body_offset + start),
         });
+        cursor = end_cursor.max(expect_close + 1);
     }
 
     out.sort_by_key(|p| (p.span.line, p.span.col));
@@ -197,12 +295,19 @@ fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> V
 }
 
 fn normalize_expr(input: &str) -> String {
-    input
+    let mut s = input
         .trim()
         .trim_end_matches(';')
         .chars()
         .filter(|c| !c.is_whitespace())
-        .collect::<String>()
+        .collect::<String>();
+
+    s = s.replace("!.", ".");
+    s = s.replace(".length", ".len()");
+    s = s.replace("undefined", "none");
+    s = s.replace("null", "none");
+    s = s.replace('_', "");
+    s.to_ascii_lowercase()
 }
 
 fn find_matching_brace(src: &str, open_idx: usize) -> Option<usize> {
@@ -215,19 +320,218 @@ fn find_matching_brace(src: &str, open_idx: usize) -> Option<usize> {
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
     let mut escaped = false;
 
-    for (idx, ch) in src.char_indices().skip_while(|(i, _)| *i < open_idx) {
+    let mut idx = open_idx;
+    while idx < bytes.len() {
+        let ch = bytes[idx] as char;
+        let next = bytes.get(idx + 1).copied().map(char::from);
+
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if in_block_comment {
+            if ch == '*' && next == Some('/') {
+                in_block_comment = false;
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+
         if escaped {
             escaped = false;
+            idx += 1;
             continue;
         }
 
         if ch == '\\' && (in_single || in_double || in_backtick) {
             escaped = true;
+            idx += 1;
             continue;
         }
 
+        if !in_single && !in_double && !in_backtick {
+            if ch == '/' && next == Some('/') {
+                in_line_comment = true;
+                idx += 2;
+                continue;
+            }
+            if ch == '/' && next == Some('*') {
+                in_block_comment = true;
+                idx += 2;
+                continue;
+            }
+        }
+
+        if !in_double && !in_backtick && ch == '\'' {
+            in_single = !in_single;
+            idx += 1;
+            continue;
+        }
+        if !in_single && !in_backtick && ch == '"' {
+            in_double = !in_double;
+            idx += 1;
+            continue;
+        }
+        if !in_single && !in_double && ch == '`' {
+            in_backtick = !in_backtick;
+            idx += 1;
+            continue;
+        }
+
+        if in_single || in_double || in_backtick {
+            idx += 1;
+            continue;
+        }
+
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn find_matching_paren(src: &str, open_idx: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_idx).copied() != Some(b'(') {
+        return None;
+    }
+
+    let mut depth: i32 = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut escaped = false;
+
+    let mut idx = open_idx;
+    while idx < bytes.len() {
+        let ch = bytes[idx] as char;
+        let next = bytes.get(idx + 1).copied().map(char::from);
+
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if in_block_comment {
+            if ch == '*' && next == Some('/') {
+                in_block_comment = false;
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+
+        if ch == '\\' && (in_single || in_double || in_backtick) {
+            escaped = true;
+            idx += 1;
+            continue;
+        }
+
+        if !in_single && !in_double && !in_backtick {
+            if ch == '/' && next == Some('/') {
+                in_line_comment = true;
+                idx += 2;
+                continue;
+            }
+            if ch == '/' && next == Some('*') {
+                in_block_comment = true;
+                idx += 2;
+                continue;
+            }
+        }
+
+        if !in_double && !in_backtick && ch == '\'' {
+            in_single = !in_single;
+            idx += 1;
+            continue;
+        }
+        if !in_single && !in_backtick && ch == '"' {
+            in_double = !in_double;
+            idx += 1;
+            continue;
+        }
+        if !in_single && !in_double && ch == '`' {
+            in_backtick = !in_backtick;
+            idx += 1;
+            continue;
+        }
+
+        if in_single || in_double || in_backtick {
+            idx += 1;
+            continue;
+        }
+
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn skip_ws(src: &str, mut idx: usize) -> usize {
+    while idx < src.len() {
+        let Some(ch) = src[idx..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+fn first_argument(args: &str) -> &str {
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut escaped = false;
+
+    for (idx, ch) in args.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double || in_backtick) {
+            escaped = true;
+            continue;
+        }
         if !in_double && !in_backtick && ch == '\'' {
             in_single = !in_single;
             continue;
@@ -240,21 +544,23 @@ fn find_matching_brace(src: &str, open_idx: usize) -> Option<usize> {
             in_backtick = !in_backtick;
             continue;
         }
-
         if in_single || in_double || in_backtick {
             continue;
         }
-
-        if ch == '{' {
-            depth += 1;
-        } else if ch == '}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(idx);
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            ',' if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 => {
+                return args[..idx].trim();
             }
+            _ => {}
         }
     }
-    None
+    args.trim()
 }
 
 fn span_from_offset(file: &Path, src: &str, offset: usize) -> SourceSpan {

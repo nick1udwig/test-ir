@@ -62,8 +62,10 @@ fn compile_file(
     let mut tests = Vec::new();
     let mut compile_errors = Vec::new();
 
-    let test_re = Regex::new(r#"(?ms)#\s*\[\s*test\s*\]\s*fn\s+([A-Za-z0-9_]+)\s*\(\s*\)\s*\{"#)
-        .expect("valid regex");
+    let test_re = Regex::new(
+        r#"(?ms)#\s*\[\s*(?:tokio::)?test(?:\s*\([^)]*\))?\s*\]\s*(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*\{"#,
+    )
+    .expect("valid regex");
 
     for cap in test_re.captures_iter(src) {
         let Some(m) = cap.get(0) else { continue };
@@ -139,31 +141,381 @@ fn parse_setup_actions(file: &Path, src: &str, body: &str, body_offset: usize) -
 
 fn parse_predicates(file: &Path, src: &str, body: &str, body_offset: usize) -> Vec<Predicate> {
     let mut out = Vec::new();
-
-    let assert_eq_re = Regex::new(r#"assert_eq!\s*\(([^,]+),\s*([^)]+)\)"#).expect("regex");
-    for cap in assert_eq_re.captures_iter(body) {
-        let Some(m) = cap.get(0) else { continue };
-        out.push(Predicate {
-            atom: PredicateAtom {
-                kind: "eq".to_string(),
-                lhs: normalize_expr(&cap[1]),
-                rhs: normalize_expr(&cap[2]),
-            },
-            span: span_from_offset(file, src, body_offset + m.start()),
-        });
-    }
+    out.extend(parse_assert_eq_predicates(file, src, body, body_offset));
+    out.extend(parse_assert_predicates(file, src, body, body_offset));
 
     out.sort_by_key(|p| (p.span.line, p.span.col));
     out
 }
 
+fn parse_assert_eq_predicates(
+    file: &Path,
+    src: &str,
+    body: &str,
+    body_offset: usize,
+) -> Vec<Predicate> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(found) = body[cursor..].find("assert_eq!(") {
+        let start = cursor + found;
+        let open = start + "assert_eq!".len();
+        if body.as_bytes().get(open).copied() != Some(b'(') {
+            cursor = start + 1;
+            continue;
+        }
+        let Some(close) = find_matching_paren(body, open) else {
+            cursor = start + 1;
+            continue;
+        };
+        let args = &body[open + 1..close];
+        if let Some((lhs, rhs)) = split_top_level_comma(args) {
+            out.push(Predicate {
+                atom: PredicateAtom {
+                    kind: "eq".to_string(),
+                    lhs: normalize_expr(lhs),
+                    rhs: normalize_expr(first_macro_arg(rhs)),
+                },
+                span: span_from_offset(file, src, body_offset + start),
+            });
+        }
+        cursor = close + 1;
+    }
+    out
+}
+
+fn parse_assert_predicates(
+    file: &Path,
+    src: &str,
+    body: &str,
+    body_offset: usize,
+) -> Vec<Predicate> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(found) = body[cursor..].find("assert!(") {
+        let start = cursor + found;
+        let open = start + "assert!".len();
+        if body.as_bytes().get(open).copied() != Some(b'(') {
+            cursor = start + 1;
+            continue;
+        }
+        let Some(close) = find_matching_paren(body, open) else {
+            cursor = start + 1;
+            continue;
+        };
+        let args = &body[open + 1..close];
+        let cond = first_macro_arg(args).trim();
+        if let Some(pred) = parse_assert_condition(cond, file, src, body_offset + start) {
+            out.push(pred);
+        }
+        cursor = close + 1;
+    }
+    out
+}
+
+fn parse_assert_condition(
+    cond: &str,
+    file: &Path,
+    src: &str,
+    absolute_offset: usize,
+) -> Option<Predicate> {
+    if let Some((lhs, rhs)) = split_top_level_operator(cond, ">=") {
+        return Some(Predicate {
+            atom: PredicateAtom {
+                kind: "gte".to_string(),
+                lhs: normalize_expr(lhs),
+                rhs: normalize_expr(rhs),
+            },
+            span: span_from_offset(file, src, absolute_offset),
+        });
+    }
+    if let Some((lhs, rhs)) = split_top_level_operator(cond, "<=") {
+        return Some(Predicate {
+            atom: PredicateAtom {
+                kind: "lte".to_string(),
+                lhs: normalize_expr(lhs),
+                rhs: normalize_expr(rhs),
+            },
+            span: span_from_offset(file, src, absolute_offset),
+        });
+    }
+    if let Some((lhs, rhs)) = split_top_level_operator(cond, ">") {
+        return Some(Predicate {
+            atom: PredicateAtom {
+                kind: "gt".to_string(),
+                lhs: normalize_expr(lhs),
+                rhs: normalize_expr(rhs),
+            },
+            span: span_from_offset(file, src, absolute_offset),
+        });
+    }
+    if let Some((lhs, rhs)) = split_top_level_operator(cond, "<") {
+        return Some(Predicate {
+            atom: PredicateAtom {
+                kind: "lt".to_string(),
+                lhs: normalize_expr(lhs),
+                rhs: normalize_expr(rhs),
+            },
+            span: span_from_offset(file, src, absolute_offset),
+        });
+    }
+    if let Some((lhs, rhs)) = split_top_level_operator(cond, "==") {
+        return Some(Predicate {
+            atom: PredicateAtom {
+                kind: "eq".to_string(),
+                lhs: normalize_expr(lhs),
+                rhs: normalize_expr(rhs),
+            },
+            span: span_from_offset(file, src, absolute_offset),
+        });
+    }
+    if let Some((lhs, rhs)) = split_top_level_operator(cond, "!=") {
+        return Some(Predicate {
+            atom: PredicateAtom {
+                kind: "neq".to_string(),
+                lhs: normalize_expr(lhs),
+                rhs: normalize_expr(rhs),
+            },
+            span: span_from_offset(file, src, absolute_offset),
+        });
+    }
+    if let Some(stripped) = cond.trim().strip_prefix('!') {
+        return Some(Predicate {
+            atom: PredicateAtom {
+                kind: "eq".to_string(),
+                lhs: normalize_expr(stripped),
+                rhs: "false".to_string(),
+            },
+            span: span_from_offset(file, src, absolute_offset),
+        });
+    }
+    if cond.trim().ends_with(".is_some()") {
+        return Some(Predicate {
+            atom: PredicateAtom {
+                kind: "is_present".to_string(),
+                lhs: normalize_expr(cond.trim().trim_end_matches(".is_some()")),
+                rhs: String::new(),
+            },
+            span: span_from_offset(file, src, absolute_offset),
+        });
+    }
+    if cond.trim().ends_with(".is_none()") {
+        return Some(Predicate {
+            atom: PredicateAtom {
+                kind: "is_absent".to_string(),
+                lhs: normalize_expr(cond.trim().trim_end_matches(".is_none()")),
+                rhs: String::new(),
+            },
+            span: span_from_offset(file, src, absolute_offset),
+        });
+    }
+
+    let contains_re =
+        Regex::new(r#"^\s*(.+?)\.contains\s*\(\s*(.+?)\s*\)\s*$"#).expect("valid regex");
+    if let Some(c) = contains_re.captures(cond) {
+        return Some(Predicate {
+            atom: PredicateAtom {
+                kind: "contains".to_string(),
+                lhs: normalize_expr(&c[1]),
+                rhs: normalize_expr(&c[2]),
+            },
+            span: span_from_offset(file, src, absolute_offset),
+        });
+    }
+
+    Some(Predicate {
+        atom: PredicateAtom {
+            kind: "eq".to_string(),
+            lhs: normalize_expr(cond.trim()),
+            rhs: "true".to_string(),
+        },
+        span: span_from_offset(file, src, absolute_offset),
+    })
+}
+
 fn normalize_expr(input: &str) -> String {
-    input
+    let mut s = input
         .trim()
         .trim_end_matches(';')
         .chars()
         .filter(|c| !c.is_whitespace())
-        .collect::<String>()
+        .collect::<String>();
+
+    s = s.replace(".to_string()", "");
+    s = s.replace("None", "none");
+    s = s.replace("_", "");
+
+    loop {
+        if s.starts_with("Some(") && s.ends_with(')') {
+            s = s
+                .trim_start_matches("Some(")
+                .trim_end_matches(')')
+                .to_string();
+            continue;
+        }
+        if s.starts_with('&') {
+            s = s.trim_start_matches('&').to_string();
+            continue;
+        }
+        break;
+    }
+
+    s.to_ascii_lowercase()
+}
+
+fn first_macro_arg(args: &str) -> &str {
+    split_top_level_comma(args)
+        .map(|(first, _)| first)
+        .unwrap_or(args)
+}
+
+fn split_top_level_comma(input: &str) -> Option<(&str, &str)> {
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            ',' if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 => {
+                let lhs = input[..idx].trim();
+                let rhs = input[idx + 1..].trim();
+                return Some((lhs, rhs));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_operator<'a>(input: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = input.as_bytes();
+    let op_bytes = op.as_bytes();
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if in_single || in_double {
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            _ => {}
+        }
+
+        if depth_paren == 0
+            && depth_brace == 0
+            && depth_bracket == 0
+            && i + op_bytes.len() <= bytes.len()
+            && &bytes[i..i + op_bytes.len()] == op_bytes
+        {
+            let lhs = input[..i].trim();
+            let rhs = input[i + op_bytes.len()..].trim();
+            return Some((lhs, rhs));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_paren(src: &str, open_idx: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_idx).copied() != Some(b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in src.char_indices().skip_while(|(i, _)| *i < open_idx) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 fn find_matching_brace(src: &str, open_idx: usize) -> Option<usize> {
