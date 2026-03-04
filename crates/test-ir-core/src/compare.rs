@@ -1171,10 +1171,25 @@ fn strip_call_arg_segment(lhs: &str) -> String {
 
 fn normalize_equivalence_token(input: &str) -> String {
     let mut s = input.trim().to_string();
+    if let Some(raw) = normalize_rust_raw_fragment_token(&s) {
+        s = raw;
+    }
     while s.starts_with('(') && s.ends_with(')') && has_balanced_outer_parens(&s) {
         s = s[1..s.len() - 1].trim().to_string();
     }
     s
+}
+
+fn normalize_rust_raw_fragment_token(input: &str) -> Option<String> {
+    let normalized = if input.starts_with("r#\"") && input.ends_with("\"#") && input.len() >= 5 {
+        input[3..input.len() - 2].to_string()
+    } else if input.starts_with("r#\\\"") && input.ends_with("\\\"#") && input.len() >= 7 {
+        input[4..input.len() - 3].replace("\\\"", "\"")
+    } else {
+        return None;
+    };
+    let escaped = normalized.replace('\\', "\\\\").replace('"', "\\\"");
+    Some(format!("\"{escaped}\""))
 }
 
 fn predicate_atoms_equivalent_nonzero_count_presence(a: &PredicateAtom, b: &PredicateAtom) -> bool {
@@ -1490,6 +1505,8 @@ fn normalize_predicate_expr(input: &str) -> String {
         "normalcallcount" => "normalcalls".to_string(),
         "aggressivecallcount" => "aggressivecalls".to_string(),
         "live" => "livemessages".to_string(),
+        "delegatedpassstatusok" => "\"ok\"".to_string(),
+        "delegatedpassstatuserror" => "\"error\"".to_string(),
         _ => s,
     };
     s = s.replace("h.conversationid", "convid");
@@ -2895,6 +2912,14 @@ mod tests {
             "result.summary.content"
         );
         assert_eq!(
+            normalize_predicate_expr("DelegatedPassStatus::Ok"),
+            "\"ok\""
+        );
+        assert_eq!(
+            normalize_predicate_expr("DelegatedPassStatus::Error"),
+            "\"error\""
+        );
+        assert_eq!(
             normalize_predicate_expr("metadata.createdSummaryIds"),
             "createdsummaryids"
         );
@@ -3182,6 +3207,21 @@ mod tests {
             lhs: "messages[0].content".to_string(),
             rhs: r##"r#"{"type":"text""#"##.to_string(),
         });
+        assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground, &derived));
+    }
+
+    #[test]
+    fn predicate_atom_equivalence_matches_raw_fragment_rhs_without_pre_canonicalization() {
+        let ground = PredicateAtom {
+            kind: "not_contains".to_string(),
+            lhs: "messages[0].content".to_string(),
+            rhs: "\"{\\\"type\\\":\\\"text\\\"\"".to_string(),
+        };
+        let derived = PredicateAtom {
+            kind: "not_contains".to_string(),
+            lhs: "messages[0].content".to_string(),
+            rhs: r##"r#"{"type":"text""#"##.to_string(),
+        };
         assert!(predicate_atoms_equivalent_with_call_arg_flex(&ground, &derived));
     }
 
